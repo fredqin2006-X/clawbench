@@ -1,6 +1,6 @@
-# ClawBench Safecode Kit
+# ClawBench 个人版
 
-这是基于 [ClawBench 上游仓库](https://github.com/clawbench-dev/clawbench) 维护的个人版本。上游功能会持续同步，本仓库保留个人需要的委派模式、Kimi Code 适配和家庭版部署改动。
+这是基于 [ClawBench 上游仓库](https://github.com/clawbench-dev/clawbench) 维护的个人版本。上游功能会持续同步，本仓库保留个人需要的委派模式、Kimi Code 适配和主版、家庭版部署改动。
 
 ## 相对上游的修改
 
@@ -19,7 +19,7 @@
 
 - 上游仓库：[clawbench-dev/clawbench](https://github.com/clawbench-dev/clawbench)
 - 个人仓库：[fredqin2006-X/clawbench](https://github.com/fredqin2006-X/clawbench)
-- 家庭版同步目标：[fredqin2006-X/clawbench-safecode-kit](https://github.com/fredqin2006-X/clawbench-safecode-kit)
+- 本地更新会同步到 `Clawbench-home` 家庭版部署。
 
 ## 开发
 

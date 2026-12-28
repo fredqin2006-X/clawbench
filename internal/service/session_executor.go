@@ -799,6 +799,7 @@ func (e *SessionExecutor) handleNonTerminalEvent(event ai.StreamEvent) {
 	// Inject per-tool duration into completion events before forwarding,
 	// so WS clients and AccumulateBlock both see it.
 	if event.Type == eventTypeToolUse || event.Type == eventTypeToolResult {
+		e.preserveCompletedCompactionState(&event)
 		e.trackToolDuration(&event)
 	}
 
@@ -1407,6 +1408,33 @@ func (e *SessionExecutor) trackToolDuration(event *ai.StreamEvent) {
 	}
 	if _, ok := e.toolStarts[event.Tool.ID]; !ok {
 		e.toolStarts[event.Tool.ID] = time.Now()
+	}
+}
+
+// preserveCompletedCompactionState repairs the statusless statistics update
+// Claude ACP may emit after a compaction result. That update reuses the same
+// tool ID, but has done=false and no status. If it reaches a client after the
+// result, it must keep the completed state and duration instead of looking like
+// a newly running tool and starting a second timer.
+func (e *SessionExecutor) preserveCompletedCompactionState(event *ai.StreamEvent) {
+	if event == nil || event.Type != eventTypeToolUse || event.Tool == nil ||
+		event.Tool.ID == "" || event.Tool.Name != ai.CompactionToolName ||
+		event.Tool.Done || event.Tool.Status != "" {
+		return
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	block := e.findToolBlock(event.Tool.ID)
+	if block == nil || block.Name != ai.CompactionToolName || !block.Done {
+		return
+	}
+	event.Tool.Done = true
+	if event.Tool.Status == "" {
+		event.Tool.Status = block.Status
+	}
+	if event.Tool.DurationMs == 0 {
+		event.Tool.DurationMs = block.DurationMs
 	}
 }
 
@@ -2126,6 +2154,7 @@ func (e *SessionExecutor) drainRemainingEvents(eventCh <-chan ai.StreamEvent) {
 	for event := range eventCh {
 		switch event.Type {
 		case eventTypeToolUse, eventTypeToolResult:
+			e.preserveCompletedCompactionState(&event)
 			e.trackToolDuration(&event)
 			// e.blocks is only touched by this executor's goroutines; a
 			// concurrent FlushStreamingNow read is safe via e.mu.

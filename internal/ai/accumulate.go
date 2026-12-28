@@ -271,7 +271,13 @@ func AccumulateBlock(blocks *[]model.ContentBlock, event StreamEvent) (thinkID s
 				if (*blocks)[i].ParentToolCallID == "" && event.Tool.ParentToolCallID != "" {
 					(*blocks)[i].ParentToolCallID = event.Tool.ParentToolCallID
 				}
-				(*blocks)[i].Done = event.Tool.Done
+				// Done is monotonic. A false value also represents an update that
+				// carries no terminal status. Claude ACP emits token statistics
+				// after compaction in such a statusless update, and assigning false
+				// here would reopen a card that already completed.
+				if event.Tool.Done {
+					(*blocks)[i].Done = true
+				}
 				// Assigned, never only set: a queued call's card is cleared by
 				// the frame that starts it, and that frame carries Queued=false.
 				(*blocks)[i].Queued = event.Tool.Queued

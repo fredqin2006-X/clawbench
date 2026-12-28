@@ -71,6 +71,63 @@ func TestExecutor_BatchedToolCallsFlushedTogether(t *testing.T) {
 	assert.Len(t, executor.pendingToolCalls, 0, "pending tool-call set must be drained by flush")
 }
 
+func TestExecutor_CompactionStatisticsDoNotReopenCompletedCall(t *testing.T) {
+	setupExecutorDB(t)
+	model.Agents = map[string]*model.Agent{
+		"test-agent": {ID: "test-agent", Name: "Test", Backend: "test"},
+	}
+	defer func() { model.Agents = nil }()
+
+	sid := setupExecutorSession(t, "test-agent")
+	executor := NewSessionExecutor(context.Background(), RunConfig{
+		Mode:        ModeInteractive,
+		ProjectPath: "/test",
+		BackendName: "claude",
+		SessionID:   sid,
+		AgentID:     "test-agent",
+	})
+	defer executor.unregisterActiveStream()
+
+	var forwarded []ai.StreamEvent
+	executor.coalescer = &streamCoalescer{emit: func(event ai.StreamEvent) {
+		forwarded = append(forwarded, event)
+	}}
+
+	executor.handleNonTerminalEvent(ai.StreamEvent{
+		Type: eventTypeToolUse,
+		Tool: &ai.ToolCall{Name: ai.CompactionToolName, ID: "compact-1"},
+	})
+	executor.handleNonTerminalEvent(ai.StreamEvent{
+		Type: eventTypeToolResult,
+		Tool: &ai.ToolCall{ID: "compact-1", Status: "success", Output: "compacted"},
+	})
+	executor.flushCoalesced()
+
+	executor.handleNonTerminalEvent(ai.StreamEvent{
+		Type: eventTypeToolUse,
+		Tool: &ai.ToolCall{Name: ai.CompactionToolName, ID: "compact-1", Input: `{"preTokens":180000}`},
+	})
+	executor.flushCoalesced()
+
+	executor.mu.Lock()
+	block := executor.findToolBlock("compact-1")
+	require.NotNil(t, block)
+	assert.True(t, block.Done)
+	assert.Equal(t, "success", block.Status)
+	executor.mu.Unlock()
+
+	var lastCompaction *ai.StreamEvent
+	for i := range forwarded {
+		if forwarded[i].Tool != nil && forwarded[i].Tool.ID == "compact-1" {
+			lastCompaction = &forwarded[i]
+		}
+	}
+	require.NotNil(t, lastCompaction)
+	assert.True(t, lastCompaction.Tool.Done, "late statistics must keep the completed state on the wire")
+	assert.Equal(t, "success", lastCompaction.Tool.Status)
+	assert.Empty(t, executor.toolStarts, "late statistics must not start a second duration timer")
+}
+
 // TestExecutor_BatchedContextStateFlushed verifies that context-state updates
 // (usage/mode) are accumulated in the pending map and applied atomically by
 // the flush, rather than written per event.

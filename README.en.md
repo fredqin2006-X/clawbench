@@ -1,6 +1,6 @@
-# ClawBench Safecode Kit
+# ClawBench Personal Build
 
-This is a personal build based on the [ClawBench upstream repository](https://github.com/clawbench-dev/clawbench). It keeps upstream updates while carrying the delegation mode, Kimi Code support, and family-edition deployment changes used by this setup.
+This is a personal build based on the [ClawBench upstream repository](https://github.com/clawbench-dev/clawbench). It keeps upstream updates while carrying the delegation mode, Kimi Code support, and the main and family deployment changes used by this setup.
 
 ## Changes from upstream
 
@@ -19,7 +19,7 @@ This build uses Kimi Code through `kimi acp`. ClawBench has been verified to ini
 
 - Upstream: [clawbench-dev/clawbench](https://github.com/clawbench-dev/clawbench)
 - Personal repository: [fredqin2006-X/clawbench](https://github.com/fredqin2006-X/clawbench)
-- Family build target: [fredqin2006-X/clawbench-safecode-kit](https://github.com/fredqin2006-X/clawbench-safecode-kit)
+- Local updates are synchronized to the `Clawbench-home` family deployment.
 
 ## Development
 

@@ -227,28 +227,32 @@ func TestMapACPSessionUpdate_NoCompactionOnNormalTurn(t *testing.T) {
 // TestMapACPSessionUpdate_CompactionToolIsNotDeepThink replays the frames the
 // installed adapters send to an AIR client (claude-agent-acp 0.119.2, codex-acp
 // 2.17.0). Both use kind=think, which used to surface as "DeepThink". The
-// terminal frame must close the same call.
+// terminal frame must close the same call, and the token counts Claude sends
+// after it, in an update without a status, must not reopen it.
 func TestMapACPSessionUpdate_CompactionToolIsNotDeepThink(t *testing.T) {
 	airMeta := `"_meta":{"jetbrains":{"air":{"version":1,"contextCompaction":{"version":1}}}}`
 	tests := []struct {
-		name, backend, start, end, wantStatus string
+		name, backend, start, end, facts, wantStatus string
 	}{
 		{
 			"claude AIR", "claude",
 			`{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Compact conversation","kind":"think","status":"in_progress",` + airMeta + `}`,
 			`{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed",` + airMeta + `}`,
+			`{"sessionUpdate":"tool_call_update","toolCallId":"c1","_meta":{"jetbrains":{"air":{"version":1,"contextCompaction":{"version":1,"trigger":"automatic","preTokens":180000,"postTokens":9000}}}}}`,
 			"success",
 		},
 		{
 			"claude upstream", "claude",
 			`{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Compact conversation","kind":"think","status":"in_progress","_meta":{"claudeCode":{"toolName":"compact"}}}`,
 			`{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"failed","_meta":{"claudeCode":{"toolName":"compact"}}}`,
+			`{"sessionUpdate":"tool_call_update","toolCallId":"c1","rawOutput":{"preTokens":180000},"_meta":{"claudeCode":{"toolName":"compact"}}}`,
 			"error",
 		},
 		{
 			"codex", "codex",
 			`{"sessionUpdate":"tool_call","toolCallId":"c1","title":"Compact conversation","kind":"think","status":"in_progress"}`,
 			`{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed"}`,
+			"",
 			"success",
 		},
 	}
@@ -256,7 +260,10 @@ func TestMapACPSessionUpdate_CompactionToolIsNotDeepThink(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			conn := newACPConn(&model.Agent{ID: tt.backend, Backend: tt.backend}, "s1")
 			ch := make(chan StreamEvent, 64)
-			for _, frame := range []string{tt.start, tt.end} {
+			for _, frame := range []string{tt.start, tt.end, tt.facts} {
+				if frame == "" {
+					continue
+				}
 				var update acp.SessionUpdate
 				require.NoError(t, json.Unmarshal([]byte(frame), &update))
 				mapACPSessionUpdate(update, ch, context.Background(), conn, nil)
