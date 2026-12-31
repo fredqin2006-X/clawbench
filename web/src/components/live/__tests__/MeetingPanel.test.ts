@@ -31,13 +31,13 @@ vi.mock('@/composables/useLiveShare', () => ({
   useLiveShare: () => ({ state: shareState, token: shareToken }),
 }))
 
-/** The back handler the shell registers via useFeatureBackHandler. */
+/** The back handler the shell registers via usePanelBack. */
 let backHandler: { enabled: () => boolean; goBack: () => void } | null = null
-vi.mock('@/composables/useEdgeSwipeBack', () => ({
-  useFeatureBackHandler: vi.fn((_id: string, enabled: () => boolean, goBack: () => void) => {
-    backHandler = { enabled, goBack }
+vi.mock('@/composables/useBackHandler', () => ({
+  usePanelBack: vi.fn((_id: string, options: { active: () => boolean; canGoBack: () => boolean; goBack: () => void }) => {
+    backHandler = { enabled: () => options.active() && options.canGoBack(), goBack: options.goBack }
   }),
-  PRIORITY_PAGE: 100,
+  registerBackHandler: vi.fn(() => () => {}),
 }))
 
 /**
@@ -265,7 +265,7 @@ describe('MeetingPanel state machine', () => {
   })
 
   /**
-   * 创建会议 carries the jump into 设置 → 中继服务, because the relay is
+   * 创建会议 carries the jump into 设置 → 媒体转发服务, because the relay is
    * installation-wide and the form only holds the per-meeting switch. Coming
    * back must land on the half-filled form — the panel's normal rule is to drop
    * a 创建/加入 page on re-entry, which is exactly wrong for a jump taken FROM

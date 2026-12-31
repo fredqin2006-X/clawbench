@@ -18,7 +18,7 @@ vi.mock('@/stores/app', () => ({
 }))
 
 import ClocStatsPanel from '@/components/stats/ClocStatsPanel.vue'
-import { resetGitStats } from '@/composables/useGitCodeStats'
+import { resetGitStats, useGitCodeStats } from '@/composables/useGitCodeStats'
 
 const zhMessages = {
   common: { loading: '加载中' },
@@ -83,15 +83,6 @@ async function mountPanel() {
   await flushPromises()
   await nextTick()
   return wrapper
-}
-
-/** Poll until `cond` holds — the skeleton gate is time-based by design. */
-async function waitFor(cond: () => boolean, timeoutMs = 3000): Promise<void> {
-  const start = Date.now()
-  while (!cond()) {
-    if (Date.now() - start > timeoutMs) throw new Error('waitFor timed out')
-    await new Promise(r => setTimeout(r, 20))
-  }
 }
 
 describe('ClocStatsPanel', () => {
@@ -213,5 +204,28 @@ describe('ClocStatsPanel', () => {
     await nextTick()
     expect(wrapper.find('.skeleton-stub').exists()).toBe(false)
     expect(wrapper.text()).toContain('Go')
+  })
+
+  it('keeps the old scan on screen while a refresh runs (no skeleton once loaded)', async () => {
+    mockApiGet.mockResolvedValue(clocMock)
+    const wrapper = await mountPanel()
+    await flushPromises()
+    expect(wrapper.text()).toContain('TypeScript')
+    expect(wrapper.find('.skeleton-stub').exists()).toBe(false)
+
+    const pending: ((v: unknown) => void)[] = []
+    mockApiGet.mockImplementation(() => new Promise(r => { pending.push(r as (v: unknown) => void) }))
+    const stats = useGitCodeStats()
+    void stats.loadCloc()
+    await nextTick()
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('.skeleton-stub').exists()).toBe(false)
+    expect(wrapper.text()).toContain('TypeScript')
+
+    for (const release of pending) release(clocMock)
+    await flushPromises()
+    expect(wrapper.text()).toContain('TypeScript')
   })
 })

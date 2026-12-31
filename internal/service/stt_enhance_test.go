@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"clawbench/internal/model"
+	"clawbench/internal/projectdoc"
 	"clawbench/internal/stt"
 )
 
@@ -130,14 +131,19 @@ func TestParseSTTEnrichment(t *testing.T) {
 
 func waitForSTTCondition(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	// Generous ceiling: the condition is met by a background goroutine that
+	// also writes the on-disk cache, and the Windows runner's temp-dir I/O made
+	// the 2s window flaky (measured: "condition not met within 2s"). This is a
+	// bound on how long a PASSING run waits, not a timeout assertion.
+	const limit = 15 * time.Second
+	deadline := time.Now().Add(limit)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatal("condition not met within 2s")
+	t.Fatalf("condition not met within %s", limit)
 }
 
 // TestSTTEnhancementAutoUsesProjectDocument covers the two-stage answer: the
@@ -247,7 +253,8 @@ func TestSTTEnhancementNoModelNeverSummarizes(t *testing.T) {
 	limits := stt.Limits{MaxContextRunes: 200}
 	_, first := STTEnhancement(project, limits)
 	_, second := STTEnhancement(project, limits)
-	time.Sleep(50 * time.Millisecond) // give a stray goroutine a chance to run
+	// 故意等待：给可能存在的后台 goroutine 一个运行窗口（否定断言，无正向信号）。
+	time.Sleep(50 * time.Millisecond)
 	if calls != 0 {
 		t.Fatalf("model called %d times with no model configured", calls)
 	}
@@ -371,5 +378,61 @@ func TestSTTSummaryModelKeyUsesProviderDefault(t *testing.T) {
 	}})
 	if got := sttSummaryModelKey(); got != "" {
 		t.Fatalf("sttSummaryModelKey() = %q, want empty when no model is known", got)
+	}
+}
+
+// TestSTTEnhancementStaleSnapshotDoesNotResummarize 钉住「已经摘要过的文档不再
+// 调模型」：sttEnhanceCached 读到的快照可能已经过期（后台摘要刚好在它读完之后
+// 落地并清掉 in-flight 标记）。判定必须在锁内重新读缓存，信调用方传来的旧快照
+// 就会为同一份文档再起一次模型调用——CI 上偶发「model called 2 times」就是它。
+func TestSTTEnhancementStaleSnapshotDoesNotResummarize(t *testing.T) {
+	project := t.TempDir()
+	if err := os.WriteFile(filepath.Join(project, "AGENTS.md"), []byte("# 项目\n\n**ClawBench** 说明\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resetSTTEnhance(t, model.STTConfig{HotwordMode: "auto", ContextMode: "auto"}, t.TempDir())
+	pid := int64(1)
+	model.ReplaceProviders([]*model.Provider{{
+		ID: pid, Name: "Test", Protocol: model.ProviderProtocolOpenAI,
+		BaseURL: "http://summary.invalid", APIKey: "k", AuthMode: model.ProviderAuthAuto,
+	}})
+	model.ConfigInstance.HelperModel.ProviderID = &pid
+	model.ConfigInstance.HelperModel.Model = "summary-model"
+
+	oldEnrich := sttEnrichDoc
+	calls := 0
+	sttEnrichDoc = func(context.Context, string) (sttEnriched, error) {
+		calls++
+		return sttEnriched{Context: "模型摘要", Terms: []string{"ACP"}}, nil
+	}
+	t.Cleanup(func() { sttEnrichDoc = oldEnrich })
+
+	// 缓存里已经是「摘要完成」的状态：同一份文档、同一个模型键。
+	name, doc := projectdoc.Document(project)
+	size, modTime := sttEnhanceFileStamp(project, name)
+	modelKey := sttSummaryModelKey()
+	sttEnhanceMu.Lock()
+	sttEnhanceLoadLocked()
+	sttEnhanceMap[project] = sttEnhanceEntry{
+		File: name, Size: size, ModTime: modTime, Model: modelKey,
+		Hotwords: clampSTTTerms(STTDocTerms(doc)),
+		Context:  "模型摘要",
+		Enriched: true,
+	}
+	sttEnhanceMu.Unlock()
+
+	// 即使调用方拿着「还没摘要」的旧快照来（老签名会直接把这份快照传进来），
+	// 也不能再为同一份文档起一次模型调用。
+	sttEnhanceSummarizeInBackground(project, name, doc, size, modTime, modelKey)
+	// 故意等待：给后台 goroutine 一个运行窗口，断言「没有再次调用模型」（否定断言）。
+	time.Sleep(50 * time.Millisecond)
+	if calls != 0 {
+		t.Fatalf("model called %d times for an already-summarized document, want 0", calls)
+	}
+
+	// 正常打开同样命中缓存。
+	limits := stt.Limits{MaxHotwords: 50, MaxContextRunes: 200}
+	if _, c := STTEnhancement(project, limits); c != "模型摘要" {
+		t.Fatalf("context = %q, want the cached summary", c)
 	}
 }

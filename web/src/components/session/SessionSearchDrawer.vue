@@ -1,5 +1,13 @@
 <template>
-  <BottomSheet :open="open" auto size="wide" panel-class="session-search-sheet" @close="handleClose">
+  <BottomSheet
+    :open="open"
+    auto
+    size="wide"
+    panel-class="session-search-sheet"
+    :back-event="selectedSession ? 'back' : undefined"
+    @close="handleClose"
+    @back="selectSession(null)"
+  >
     <template #header>
       <!-- Search results list view -->
       <template v-if="!selectedSession">
@@ -32,6 +40,18 @@
           @click.stop="toggleMenu('mode')"
         >
           <span class="filter-dropdown-label">{{ modeLabel }}</span>
+          <ChevronDown :size="12" class="filter-dropdown-caret" />
+        </button>
+        <button
+          ref="scopeTriggerRef"
+          type="button"
+          class="filter-dropdown-btn"
+          :class="{ 'filter-active': searchState.scope !== 'project' }"
+          :title="t('sessionSearch.scopeLabel')"
+          data-role="search-scope-trigger"
+          @click.stop="toggleMenu('scope')"
+        >
+          <span class="filter-dropdown-label">{{ scopeLabel }}</span>
           <ChevronDown :size="12" class="filter-dropdown-caret" />
         </button>
         <button
@@ -92,6 +112,29 @@
       </PopupMenu>
 
       <PopupMenu
+        :show="openMenu === 'scope'"
+        :target-element="scopeTriggerRef"
+        :max-width="150"
+        :menu-items-count="2"
+        anchor="right"
+        @update:show="(v: boolean) => { if (!v) openMenu = null }"
+      >
+        <button
+          v-for="opt in scopeOptions"
+          :key="opt.value"
+          type="button"
+          class="filter-menu-item"
+          :data-value="opt.value"
+          :class="{ selected: searchState.scope === opt.value }"
+          @click="chooseScope(opt.value)"
+        >
+          <Check v-if="searchState.scope === opt.value" :size="13" class="filter-menu-check" />
+          <span v-else class="filter-menu-check" />
+          {{ opt.label }}
+        </button>
+      </PopupMenu>
+
+      <PopupMenu
         :show="openMenu === 'archive'"
         :target-element="archiveTriggerRef"
         :max-width="150"
@@ -140,7 +183,7 @@
         :show="openMenu === 'type'"
         :target-element="typeTriggerRef"
         :max-width="150"
-        :menu-items-count="4"
+        :menu-items-count="5"
         anchor="right"
         @update:show="(v: boolean) => { if (!v) openMenu = null }"
       >
@@ -207,6 +250,17 @@
               <span v-if="session.archived" class="session-search-item-archived">{{ t('sessionSearch.archived') }}</span>
               <span v-if="session.backend" class="session-search-item-backend">{{ session.backend }}</span>
               <span v-if="!isBrowseMode && session.chunks.length > 0" class="session-search-item-chunks">{{ t('sessionSearch.chunks', { count: session.match_count }) }}</span>
+              <!-- Cross-project hits carry their project's directory name, so
+                   two same-titled sessions from different projects stay apart.
+                   Only in "all" scope: in "project" scope every row is the same
+                   project and the tag would just be noise. -->
+              <span
+                v-if="searchState.scope === 'all' && session.project_path"
+                class="session-search-item-project"
+                :class="{ 'is-current': session.project_path === store.state.projectRoot }"
+                :style="projectTagStyle(session.project_path, session.project_path === store.state.projectRoot)"
+                :title="session.project_path"
+              >{{ baseName(session.project_path) }}</span>
             </div>
           </div>
           <!-- Infinite-scroll sentinel: loads the next browse page when visible. -->
@@ -224,6 +278,13 @@
         <span v-if="selectedSession.session_type" class="detail-meta-badge" :class="'detail-meta-type-' + selectedSession.session_type">{{ sessionTypeLabel(selectedSession.session_type) }}</span>
         <span v-if="selectedSession.backend" class="detail-meta-badge detail-meta-backend">{{ selectedSession.backend }}</span>
         <span v-if="!isBrowseMode && detailChunks.length > 0" class="detail-meta-badge detail-meta-count">{{ t('sessionSearch.chunks', { count: selectedSession.match_count }) }}</span>
+        <span
+          v-if="searchState.scope === 'all' && selectedSession.project_path"
+          class="session-search-item-project detail-meta-project"
+          :class="{ 'is-current': selectedSession.project_path === store.state.projectRoot }"
+          :style="projectTagStyle(selectedSession.project_path, selectedSession.project_path === store.state.projectRoot)"
+          :title="selectedSession.project_path"
+        >{{ baseName(selectedSession.project_path) }}</span>
         <span class="detail-meta-time">{{ formatRelativeTime(selectedSession.created_at) }}</span>
       </div>
 
@@ -250,12 +311,11 @@
                matches carry a message_id; browse/title-only previews are the
                session's first message fetched for display, not a search hit, so
                offering the jump there would be misleading.
-               Archived sessions are excluded for the same reason their footer
-               shows "Resume" instead of "Open": the history endpoint filters
-               archived rows out, so opening one 404s and the chat panel's
-               recovery branch silently switches to a DIFFERENT session. -->
+               Archived sessions are allowed: they open in the read-only chat
+               shell (GET /api/ai/chat?include_archived=1), so jumping to a
+               match works there too. -->
           <button
-            v-if="!isBrowseMode && !selectedSession?.title_only && !selectedSession?.archived && chunk.message_id"
+            v-if="!isBrowseMode && !selectedSession?.title_only && chunk.message_id"
             type="button"
             class="detail-chunk-jump"
             :title="t('sessionSearch.jumpToMatch')"
@@ -276,13 +336,19 @@
     <!-- Detail view footer (uses BottomSheet's footer slot — fixed at bottom) -->
     <template v-if="selectedSession" #footer>
       <div class="detail-footer-row">
-        <button v-if="selectedSession.archived" class="fbtn fbtn-primary detail-resume-btn" @click="emit('resume', selectedSession)">
-          <RotateCcw :size="14" />
-          {{ t('sessionSearch.resume') }}
+        <!-- 归档会话：主按钮是「查看」（进只读壳，不恢复），「恢复会话」是次按钮。
+             以前只有「恢复会话」——要看得先恢复，恢复又会占一个会话名额。 -->
+        <button v-if="selectedSession.archived" class="fbtn fbtn-primary detail-view-btn" data-action="session-search-view-archived" @click="emit('open', selectedSession)">
+          <MessageSquare :size="14" />
+          {{ t('sessionSearch.viewArchived') }}
         </button>
         <button v-else class="fbtn fbtn-primary detail-resume-btn" @click="emit('open', selectedSession)">
           <MessageSquare :size="14" />
           {{ t('sessionSearch.openSession') }}
+        </button>
+        <button v-if="selectedSession.archived" class="fbtn detail-resume-btn" data-action="session-search-resume" @click="emit('resume', selectedSession)">
+          <RotateCcw :size="14" />
+          {{ t('sessionSearch.resume') }}
         </button>
         <button v-if="selectedSession.archived" class="fbtn fbtn-danger detail-destroy-btn" @click="emit('destroy', selectedSession)">
           <Trash2 :size="14" />
@@ -295,7 +361,7 @@
 
 <script setup lang="ts">
 import DateTimeField from '@/components/common/DateTimeField.vue'
-import { ref, computed, watch, nextTick, onBeforeUpdate, onBeforeUnmount, onUnmounted, type ComponentPublicInstance } from 'vue'
+import { ref, computed, watch, nextTick, onBeforeUpdate, onBeforeUnmount, type ComponentPublicInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Search, ChevronLeft, ChevronDown, Check, User, Bot, RotateCcw, Import, MessageSquare, Trash2, Crown, AtSign, CornerDownRight } from 'lucide-vue-next'
 import BottomSheet from '@/components/common/BottomSheet.vue'
@@ -304,16 +370,18 @@ import PanelSkeleton from '@/components/common/PanelSkeleton.vue'
 import SearchInput from '@/components/common/SearchInput.vue'
 import PopupMenu from '@/components/common/PopupMenu.vue'
 import GroupMemberStack from '@/components/session/GroupMemberStack.vue'
-import { useSessionSearch, fetchSessionFirstMessage, type SessionSearchResult, type ChunkHit, type SessionArchiveFilter, type SessionSortOrder, type SessionTimeRange, type SessionTypeFilter } from '@/composables/useSessionSearch'
+import { useSessionSearch, fetchSessionFirstMessage, type SessionSearchResult, type ChunkHit, type SessionArchiveFilter, type SessionSortOrder, type SessionTimeRange, type SessionTypeFilter, type SessionSearchScope } from '@/composables/useSessionSearch'
 import { useListNav } from '@/composables/useListNav'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { useListKeys } from '@/composables/useListKeys'
 import { renderMarkdownHtml } from '@/composables/useMarkdownRenderer.ts'
 import { highlightTermsInElement, termsFromRunePositions } from '@/utils/searchHighlight'
 import { highlightTextByPositions } from '@/utils/searchUtils'
-import { registerBackHandler, PRIORITY_OVERLAY } from '@/composables/useBackHandler'
 import { escapeHtml } from '@/utils/html.ts'
 import { formatRelativeTime } from '@/utils/format'
+import { baseName } from '@/utils/path'
+import { projectTagStyle } from '@/utils/projectTag'
+import { store } from '@/stores/app'
 
 const { t } = useI18n()
 
@@ -357,15 +425,16 @@ watch(
 )
 
 // ── Search mode / filter / sort dropdowns ──
-// All four collapse into compact triggers on the search row, keeping the
+// All collapse into compact triggers on the search row, keeping the
 // header to a single line. Their options live in PopupMenu popovers.
-const openMenu = ref<'mode' | 'archive' | 'sort' | 'type' | null>(null)
+const openMenu = ref<'mode' | 'scope' | 'archive' | 'sort' | 'type' | null>(null)
 const modeTriggerRef = ref<HTMLElement | null>(null)
+const scopeTriggerRef = ref<HTMLElement | null>(null)
 const archiveTriggerRef = ref<HTMLElement | null>(null)
 const sortTriggerRef = ref<HTMLElement | null>(null)
 const typeTriggerRef = ref<HTMLElement | null>(null)
 
-function toggleMenu(menu: 'mode' | 'archive' | 'sort' | 'type') {
+function toggleMenu(menu: 'mode' | 'scope' | 'archive' | 'sort' | 'type') {
   openMenu.value = openMenu.value === menu ? null : menu
 }
 
@@ -399,8 +468,18 @@ const typeOptions = computed(() => [
   { value: 'all' as SessionTypeFilter, label: t('sessionSearch.typeAll') },
   { value: 'chat' as SessionTypeFilter, label: t('sessionSearch.typeChat') },
   { value: 'group' as SessionTypeFilter, label: t('sessionSearch.typeGroup') },
+  { value: 'workflow' as SessionTypeFilter, label: t('sessionSearch.typeWorkflow') },
   { value: 'task' as SessionTypeFilter, label: t('sessionSearch.typeTask') },
 ])
+
+const scopeOptions = computed(() => [
+  { value: 'project' as SessionSearchScope, label: t('sessionSearch.scopeProject') },
+  { value: 'all' as SessionSearchScope, label: t('sessionSearch.scopeAll') },
+])
+
+const scopeLabel = computed(() =>
+  scopeOptions.value.find(o => o.value === searchState.scope)?.label ?? ''
+)
 
 const timeOptions = computed(() => [
   { value: 'all' as SessionTimeRange, label: t('sessionSearch.timeAll') },
@@ -437,12 +516,20 @@ function chooseType(type: SessionTypeFilter) {
   setTypeFilter(type)
 }
 
+function chooseScope(scope: SessionSearchScope) {
+  openMenu.value = null
+  setScope(scope)
+}
+
 // sessionTypeLabel renders the badge text for a stored session_type.
-// 'scheduled' is the DB value for a task execution, 'group' for a group chat;
-// anything else (including the schema-default empty string) is a 1:1 chat.
+// 'scheduled' is the DB value for a task execution, 'group' for a group chat,
+// 'workflow_node' for a workflow node execution (stored as its own hidden
+// session row); anything else (including the schema-default empty string) is a
+// 1:1 chat.
 function sessionTypeLabel(sessionType: string): string {
   if (sessionType === 'scheduled') return t('sessionSearch.typeTask')
   if (sessionType === 'group') return t('sessionSearch.typeGroup')
+  if (sessionType === 'workflow_node') return t('sessionSearch.typeWorkflow')
   return t('sessionSearch.typeChat')
 }
 
@@ -497,7 +584,7 @@ async function loadFirstMessage(session: SessionSearchResult) {
   const requestId = ++lazyRequestId
   lazyChunks.value = []
   lazyLoading.value = true
-  const chunk = await fetchSessionFirstMessage(session.session_id)
+  const chunk = await fetchSessionFirstMessage(session.session_id, session.project_path || undefined)
   // Ignore stale responses if the user navigated away or picked another session.
   if (requestId !== lazyRequestId) return
   lazyLoading.value = false
@@ -547,6 +634,11 @@ function setArchiveFilter(filter: SessionArchiveFilter) {
 function setSortOrder(sort: SessionSortOrder) {
   if (searchState.sortOrder === sort) return
   search.setFilters({ sort })
+}
+
+function setScope(scope: SessionSearchScope) {
+  if (searchState.scope === scope) return
+  search.setFilters({ scope })
 }
 
 // ── Time range ──
@@ -606,15 +698,6 @@ const detailChunks = computed<ChunkHit[]>(() =>
     ? lazyChunks.value
     : (selectedSession.value?.chunks ?? [])
 )
-
-// ── Back handler for drilldown ──
-const unregisterBack = registerBackHandler({
-  id: 'session-search-detail',
-  priority: PRIORITY_OVERLAY + 1,
-  canGoBack: () => selectedSession.value !== null,
-  goBack: () => { selectSession(null) },
-})
-onUnmounted(unregisterBack)
 
 // ── Chunk DOM refs for highlight application ──
 const chunkRefs = new Map<number, HTMLElement>()
@@ -735,6 +818,11 @@ defineExpose({ focusSearchInput })
   display: flex;
   align-items: center;
   gap: var(--space-3);
+  /* Narrow phones: the five dropdown triggers no longer fit beside the search
+     box on one line (it was squeezed to ~40px). Let the triggers wrap onto a
+     second line instead of crushing the input. */
+  flex-wrap: wrap;
+  row-gap: var(--space-3);
   padding: var(--space-5) calc(14 * var(--dp));
   border-bottom: 1px solid var(--border-color, #e5e5e5);
   background: var(--bg-secondary, #f8f9fa);
@@ -742,7 +830,9 @@ defineExpose({ focusSearchInput })
 }
 
 .session-search-input-row :deep(.search-pill) {
-  flex: 1;
+  /* Preferred width of the input when the row wraps; it still grows to fill
+     the rest of the line when there is room. */
+  flex: 1 1 calc(140 * var(--dp));
   min-width: 0;
 }
 
@@ -1098,8 +1188,46 @@ defineExpose({ focusSearchInput })
   color: var(--color-purple);
 }
 
+/* Workflow node sessions: green so they read apart from chat (neutral),
+   group (purple) and task (orange). */
+.session-search-item-type-workflow_node {
+  background: color-mix(in srgb, var(--color-green) 12%, transparent);
+  color: var(--color-green);
+}
+
 .session-search-item-chunks {
   font-size: var(--font-size-2xs);
+}
+
+/* Project tag for cross-project ("all" scope) hits. Same shape as the session
+   list's row tag: directory name only, tinted by projectTagStyle; the current
+   project's tag is filled solid. Pushed to the right end of the footer row. */
+.session-search-item-project {
+  display: inline-flex;
+  flex-shrink: 1;
+  min-width: 0;
+  align-items: center;
+  margin-left: auto;
+  padding: 1px calc(6 * var(--dp));
+  border-radius: var(--radius-xs, 5px);
+  border: 1px solid transparent;
+  font-size: var(--font-size-2xs);
+  line-height: calc(16 * var(--dp));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* WebView bold compensation — same mechanism as chat markdown bold
+ * (web/css/markdown-common.css): thicken glyphs with a thin uniform
+ * -webkit-text-stroke under [data-webview-mode] only. */
+[data-webview-mode] .session-search-item-project.is-current {
+  -webkit-text-stroke: 0.1px currentColor;
+}
+
+/* In the detail meta bar the tag sits inline with the badges; the timestamp's
+   own margin-left: auto still owns the right edge. */
+.detail-meta-project {
+  margin-left: 0;
 }
 
 /* ── Drilldown detail view ── */
@@ -1226,6 +1354,11 @@ defineExpose({ focusSearchInput })
   color: var(--color-purple);
 }
 
+.detail-meta-type-workflow_node {
+  background: color-mix(in srgb, var(--color-green) 12%, transparent);
+  color: var(--color-green);
+}
+
 .detail-meta-time {
   font-size: var(--font-size-xs);
   color: var(--text-muted, #999);
@@ -1328,8 +1461,7 @@ defineExpose({ focusSearchInput })
   overflow-y: hidden;
 }
 
-/* Override BottomSheet's default footer padding/border to stay compact
-   (matches the task-exec-detail bottom action bar). */
+/* Override BottomSheet's default footer padding/border to stay compact. */
 :deep(.bs-footer) {
   padding: var(--space-3) var(--space-4);
   border-top: none;

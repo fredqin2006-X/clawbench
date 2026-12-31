@@ -37,7 +37,6 @@ vi.mock('@/composables/useAgents', () => ({
 
 vi.mock('@/composables/useBackHandler', () => ({
   registerBackHandler: () => () => {},
-  PRIORITY_OVERLAY: 1000,
 }))
 
 vi.mock('@/composables/usePwaInstall', () => ({
@@ -276,11 +275,11 @@ describe('WelcomeOverlay — grid, filters and install entry points', () => {
   it('filters by name or specialty through the search box', async () => {
     const wrapper = await mountLoaded()
 
-    await wrapper.find('.welcome-search-input').setValue('codebuddy')
+    await wrapper.find('.welcome-search input').setValue('codebuddy')
     expect(wrapper.findAll('.backend-item')).toHaveLength(1)
     expect(wrapper.find('.backend-item').attributes('data-backend')).toBe('codebuddy')
 
-    await wrapper.find('.welcome-search-input').setValue('nope')
+    await wrapper.find('.welcome-search input').setValue('nope')
     expect(wrapper.findAll('.backend-item')).toHaveLength(0)
     expect(wrapper.find('.welcome-empty').exists()).toBe(true)
 

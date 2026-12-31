@@ -7,8 +7,17 @@
     <div class="list-header">
       <div class="si-breadcrumb">
         <span class="panel-header-icon" aria-hidden="true"><Lightbulb :size="16" /></span>
-        <span>{{ t('nav.selfImprove') }}</span>
+        <span class="panel-header-title">{{ t('nav.selfImprove') }}</span>
       </div>
+      <!-- 整理进度：header 只有 36dp 高，放「已整理 x / y」+ 一小段细条；
+           完整说明在悬停提示里。读不到计数时整块不画。 -->
+      <WorkProgress
+        v-if="statusLoaded && !statusError"
+        :pending="status.pending ?? 0"
+        :improved="status.improved ?? 0"
+        :counts-known="status.countsKnown === true"
+        :progress="status.progress ?? null"
+      />
       <!-- The bar takes the room the breadcrumb leaves and pushes its button to
            the trailing edge (same arrangement as TaskListPage's header). -->
       <ActionBar class="si-header-actions" mode="menu" align="end" size="header" v-tip>
@@ -58,15 +67,17 @@
 
         <LastRunLine v-if="statusLoaded && !statusError" :run="status.lastRun" />
 
-        <!-- 整理进度：一共多少会话、整理了多少、还剩多少。读不到计数时
-             整块不画（组件里判断），不要显示一个假的 0。 -->
-        <WorkProgress
-          v-if="statusLoaded && !statusError"
-          :pending="status.pending ?? 0"
-          :improved="status.improved ?? 0"
-          :counts-known="status.countsKnown === true"
-          :progress="status.progress ?? null"
-        />
+        <!-- 整理进度：已整理 / 总数 + 短条，塞进 header（见上）。
+             这里只留本轮细节（跑着时才有）——「还有 N 个会话待整理」
+             那句文案已删。读不到计数时整块不画，不要显示一个假的 0。 -->
+        <p
+          v-if="statusLoaded && !statusError && progressPass"
+          class="si-passline"
+          data-work-progress-pass
+        >
+          <span class="si-passline__dot" aria-hidden="true"></span>
+          <span>{{ t('selfImprove.progress.passLine', { done: progressPass.done, total: progressPass.total }) }}</span>
+        </p>
 
         <!-- Five status capsules. `.seg` is the shared segmented control, the
              same one the drawer toolbars use — no bespoke button row. -->
@@ -192,6 +203,16 @@
                   </div>
                   <div v-else class="si-card__foot">
                     <div class="si-memory__meta">
+                      <ScopeBadge
+                        class="si-scope-toggle"
+                        :scope="m.scope === 'global' ? 'global' : 'project'"
+                        :hint="m.scope === 'global' ? t('selfImprove.memory.demoteHint') : t('selfImprove.memory.promoteHint')"
+                        interactive
+                        :disabled="savingMemory"
+                        data-action="move-memory-scope"
+                        :data-target-scope="m.scope === 'global' ? 'project' : 'global'"
+                        @click.stop="toggleMemoryScope(m)"
+                      />
                       <span>{{ t('selfImprove.memory.confirmed', { n: m.confirmed_count }) }}</span>
                       <span>·</span>
                       <span>
@@ -203,18 +224,8 @@
                       <span>{{ t('selfImprove.memory.sources', { n: m.sources?.length ?? 0 }) }}</span>
                     </div>
                     <div class="si-card__actions">
-                      <ScopeBadge
-                        class="si-scope-toggle"
-                        :scope="m.scope === 'global' ? 'global' : 'project'"
-                        :hint="m.scope === 'global' ? t('selfImprove.memory.demoteHint') : t('selfImprove.memory.promoteHint')"
-                        interactive
-                        :disabled="savingMemory"
-                        data-action="move-memory-scope"
-                        :data-target-scope="m.scope === 'global' ? 'project' : 'global'"
-                        @click.stop="toggleMemoryScope(m)"
-                      />
                       <button
-                        class="fbtn fbtn-icon"
+                        class="icon-btn"
                         type="button"
                         :disabled="savingMemory"
                         :title="t('selfImprove.memory.edit')"
@@ -225,7 +236,7 @@
                         <Pencil :size="14" />
                       </button>
                       <button
-                        class="fbtn fbtn-icon si-memory__pin"
+                        class="icon-btn si-memory__pin"
                         :class="{ 'is-on': m.pinned }"
                         type="button"
                         :disabled="savingMemory"
@@ -238,7 +249,7 @@
                         <component :is="m.pinned ? PinOff : Pin" :size="14" />
                       </button>
                       <button
-                        class="fbtn fbtn-icon fbtn-danger"
+                        class="icon-btn icon-btn--danger"
                         type="button"
                         :disabled="savingMemory"
                         :title="t('selfImprove.memory.delete')"
@@ -277,7 +288,7 @@
               </button>
               <span class="si-memgroup__rule" aria-hidden="true"></span>
               <button
-                class="fbtn fbtn-icon fbtn-danger si-memgroup__clear"
+                class="icon-btn icon-btn--danger si-memgroup__clear"
                 type="button"
                 :disabled="clearingDeleted"
                 :title="t('selfImprove.deleted.clear')"
@@ -304,29 +315,31 @@
                 </div>
                 <p class="si-card__body">{{ m.content }}</p>
                 <p v-if="m.deleted_reason" class="si-memory__reason">{{ m.deleted_reason }}</p>
-                <div class="si-card__actions">
-                  <button
-                    class="fbtn fbtn-icon"
-                    type="button"
-                    :disabled="savingMemory"
-                    :title="t('selfImprove.deleted.restore')"
-                    :aria-label="t('selfImprove.deleted.restore')"
-                    data-action="restore-memory"
-                    @click="restoreMemoryRow(m)"
-                  >
-                    <RotateCcw :size="14" />
-                  </button>
-                  <button
-                    class="fbtn fbtn-icon fbtn-danger"
-                    type="button"
-                    :disabled="savingMemory"
-                    :title="t('selfImprove.deleted.purge')"
-                    :aria-label="t('selfImprove.deleted.purge')"
-                    data-action="purge-memory"
-                    @click="purgeMemoryRow(m)"
-                  >
-                    <Trash2 :size="14" />
-                  </button>
+                <div class="si-card__foot">
+                  <div class="si-card__actions">
+                    <button
+                      class="icon-btn"
+                      type="button"
+                      :disabled="savingMemory"
+                      :title="t('selfImprove.deleted.restore')"
+                      :aria-label="t('selfImprove.deleted.restore')"
+                      data-action="restore-memory"
+                      @click="restoreMemoryRow(m)"
+                    >
+                      <RotateCcw :size="14" />
+                    </button>
+                    <button
+                      class="icon-btn icon-btn--danger"
+                      type="button"
+                      :disabled="savingMemory"
+                      :title="t('selfImprove.deleted.purge')"
+                      :aria-label="t('selfImprove.deleted.purge')"
+                      data-action="purge-memory"
+                      @click="purgeMemoryRow(m)"
+                    >
+                      <Trash2 :size="14" />
+                    </button>
+                  </div>
                 </div>
               </li>
             </ul>
@@ -397,9 +410,6 @@
                   <p class="si-card__body">{{ s.description || '—' }}</p>
                   <div class="si-card__foot">
                     <div class="si-memory__meta">
-                      <span v-if="s.updatedAt">{{ formatRelativeTime(s.updatedAt) }}</span>
-                    </div>
-                    <div class="si-card__actions">
                       <ScopeBadge
                         class="si-scope-toggle"
                         :scope="s.scope === 'global' ? 'global' : 'project'"
@@ -410,8 +420,11 @@
                         :data-target-scope="s.scope === 'global' ? 'project' : 'global'"
                         @click.stop="toggleSkillScope(s)"
                       />
+                      <span v-if="s.updatedAt">{{ formatRelativeTime(s.updatedAt) }}</span>
+                    </div>
+                    <div class="si-card__actions">
                       <button
-                        class="fbtn"
+                        class="icon-btn"
                         type="button"
                         :title="t('selfImprove.skill.openHint')"
                         :aria-label="t('selfImprove.skill.open')"
@@ -419,10 +432,9 @@
                         @click.stop="openSkill(s)"
                       >
                         <FileText :size="14" />
-                        {{ t('selfImprove.skill.open') }}
                       </button>
                       <button
-                        class="fbtn fbtn-icon fbtn-danger"
+                        class="icon-btn icon-btn--danger"
                         type="button"
                         :disabled="savingSkill"
                         :title="t('selfImprove.skill.delete')"
@@ -460,7 +472,7 @@
               </button>
               <span class="si-memgroup__rule" aria-hidden="true"></span>
               <button
-                class="fbtn fbtn-icon fbtn-danger si-memgroup__clear"
+                class="icon-btn icon-btn--danger si-memgroup__clear"
                 type="button"
                 :disabled="clearingDeleted"
                 :title="t('selfImprove.deleted.clear')"
@@ -486,29 +498,31 @@
                 </div>
                 <p class="si-card__body">{{ s.description || '—' }}</p>
                 <p v-if="s.reason" class="si-memory__reason">{{ s.reason }}</p>
-                <div class="si-card__actions">
-                  <button
-                    class="fbtn fbtn-icon"
-                    type="button"
-                    :disabled="savingSkill"
-                    :title="t('selfImprove.deleted.restore')"
-                    :aria-label="t('selfImprove.deleted.restore')"
-                    data-action="restore-skill"
-                    @click="restoreSkillRow(s)"
-                  >
-                    <RotateCcw :size="14" />
-                  </button>
-                  <button
-                    class="fbtn fbtn-icon fbtn-danger"
-                    type="button"
-                    :disabled="savingSkill"
-                    :title="t('selfImprove.deleted.purge')"
-                    :aria-label="t('selfImprove.deleted.purge')"
-                    data-action="purge-skill"
-                    @click="purgeSkillRow(s)"
-                  >
-                    <Trash2 :size="14" />
-                  </button>
+                <div class="si-card__foot">
+                  <div class="si-card__actions">
+                    <button
+                      class="icon-btn"
+                      type="button"
+                      :disabled="savingSkill"
+                      :title="t('selfImprove.deleted.restore')"
+                      :aria-label="t('selfImprove.deleted.restore')"
+                      data-action="restore-skill"
+                      @click="restoreSkillRow(s)"
+                    >
+                      <RotateCcw :size="14" />
+                    </button>
+                    <button
+                      class="icon-btn icon-btn--danger"
+                      type="button"
+                      :disabled="savingSkill"
+                      :title="t('selfImprove.deleted.purge')"
+                      :aria-label="t('selfImprove.deleted.purge')"
+                      data-action="purge-skill"
+                      @click="purgeSkillRow(s)"
+                    >
+                      <Trash2 :size="14" />
+                    </button>
+                  </div>
                 </div>
               </li>
             </ul>
@@ -731,6 +745,12 @@ const stopping = ref(false)
 /** 手动执行的量级弹框。 */
 const runDialogOpen = ref(false)
 const runLimitDraft = ref(20)
+
+/** 正在跑的这一轮（total 为 0 的「跑着」等于没进度可讲）。 */
+const progressPass = computed(() => {
+  const p = status.value.progress
+  return p && p.total > 0 ? p : null
+})
 
 /** 待整理的总数：弹框的上限，也是「全部」那个快捷项的数字。 */
 const pendingCount = computed(() => Math.max(0, status.value.pending ?? 0))
@@ -1503,6 +1523,36 @@ onBeforeUnmount(stopTicker)
   flex: 1 1 auto;
 }
 
+/* 本轮整理进度（正文里、两个页签上面那行）：只在跑着时出现。 */
+.si-passline {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0 var(--space-1);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.si-passline__dot {
+  width: calc(6 * var(--dp));
+  height: calc(6 * var(--dp));
+  border-radius: var(--radius-full);
+  background: var(--accent-color);
+  flex-shrink: 0;
+  animation: si-passline-breathe 1.2s ease-in-out infinite;
+}
+
+@keyframes si-passline-breathe {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .si-passline__dot { animation: none; opacity: 1; }
+}
+
 .si-body {
   flex: 1;
   min-height: 0;
@@ -1660,40 +1710,42 @@ onBeforeUnmount(stopTicker)
   padding: 0;
 }
 
-/* Footer row: the meta text on the left, the row's icon actions flush right on
-   the same line. The meta used to sit above a second full-width button row,
-   which is what made every card read as three stacked bands. */
+/* Footer row: 通栏细线隔开（和待办卡 / 工作流卡同一配方），线上面是内容，
+   线下面是元信息（作用域胶囊 + 时间等）靠左、纯图标操作按钮靠右。 */
 .si-card__foot {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: 0 var(--space-4) var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border-top: 1px solid var(--border-color);
 }
 
 .si-card__foot .si-memory__meta {
   flex: 1;
   min-width: 0;
   padding: 0;
+  align-items: center;
+}
+
+/* 作用域胶囊和右边的元信息文字之间多留一点空：同一个 gap（2dp）是给
+   文字之间的「·」用的，贴在胶囊上太挤（待办卡那边是 8dp）。 */
+.si-card__foot .si-memory__meta .si-scope-toggle {
+  margin-right: var(--space-3);
 }
 
 .si-card__foot .si-card__actions {
   margin-top: 0;
   margin-left: auto;
   padding: 0;
-  gap: var(--space-3);
+  gap: var(--space-1);
   flex-shrink: 0;
   flex-wrap: nowrap;
 }
 
-/* ── 行内操作按钮 ───────────────────────────────────────────
-   卡片行里的按钮和分享中心的动作行用同一套语言（设计指南 §按钮）：
-   纯图标药丸 .fbtn .fbtn-icon（编辑、删除、恢复、清空），破坏性加
-   .fbtn-danger，行尾的保存/取消是普通 .fbtn 药丸；作用域切换用共享的
-   ScopeBadge 胶囊（改的是作用域，比编辑删除重一档）。
-   原来那份本地「轻量按钮」（.si-litebtn 无底无边框）已删除——同一屏里
-   不能有两套按钮形状。
-   间距也和分享中心动作行一致（--space-3，6dp）：按钮换成药丸后边框比
-   原来的透明图标按钮更"实"，再用 --space-2/--space-1 会粘成一团。 */
+/* 行内操作按钮用全站共享的 `.icon-btn`（web/css/components.css）：无边框无底色
+   的 24dp 方形图标按钮，悬停才出淡底，破坏性加 `.icon-btn--danger`——和待办卡、
+   工作流卡同一套按钮语言。作用域切换仍是共享的 ScopeBadge 胶囊（改的是作用域，
+   比编辑删除重一档）。 */
 
 /* ── Badges ──────────────────────────────────────────────── */
 .si-badge {
@@ -1733,7 +1785,6 @@ onBeforeUnmount(stopTicker)
 /* 图钉按钮：钉住时点亮成主题色，一眼看出这条被 AI 钉住保护了。 */
 .si-memory__pin.is-on {
   color: var(--accent-color);
-  border-color: color-mix(in srgb, var(--accent-color) 45%, transparent);
 }
 
 .si-note {

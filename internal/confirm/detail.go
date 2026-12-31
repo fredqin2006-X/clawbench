@@ -37,6 +37,15 @@ func SetTodoTitleLookup(fn func(id int64) (string, error)) {
 	todoTitleLookup = fn
 }
 
+// memorySubjectLookup 由 main 注入，按 id 查记忆的主题（标题）。与 taskLookup
+// 同理：查不到只是描述不够好，绝不能挡住弹窗。
+var memorySubjectLookup func(id string) (string, bool)
+
+// SetMemorySubjectLookup 由 main 在启动时调用，注入记忆主题查询。
+func SetMemorySubjectLookup(fn func(id string) (string, bool)) {
+	memorySubjectLookup = fn
+}
+
 // mcpServerNamesLookup 由 main 注入，返回当前配置里的 MCP 服务名。
 // 与 taskLookup 同理：查不到只是描述不够好，绝不能挡住弹窗。
 var mcpServerNamesLookup func() []string
@@ -103,6 +112,10 @@ func Describe(rule Rule, r *http.Request) string { //nolint:gocyclo // many inde
 	case r.URL.Path == "/api/agents":
 		if agent := peekAgent(r); agent != nil {
 			parts = append(parts, "专家「"+agent.Name+"」")
+		}
+	case r.URL.Path == "/api/harnesses":
+		if d := describeHarness(r); d != "" {
+			parts = append(parts, d)
 		}
 	case r.URL.Path == "/api/mail/send":
 		parts = append(parts, describeMailSend(r)...)
@@ -257,6 +270,45 @@ func peekAgent(r *http.Request) *model.Agent {
 		return nil
 	}
 	return model.GetAgent(req.ID)
+}
+
+// describeHarness 说清这次 PATCH 改的是哪个智能体运行框架、动了哪几样。
+//
+// 弹窗只写「AI 想修改智能体运行框架配置」等于没说：改的是哪一台、改的是预算
+// 还是启动命令，用户点「允许」前必须看得到。查不到名字退回 id（与 peekAgent
+// 同理：查不到只是描述不够好，绝不挡住弹窗）。
+func describeHarness(r *http.Request) string {
+	raw, err := readAndRestoreBody(r)
+	if err != nil {
+		return ""
+	}
+	var req struct {
+		ID          string             `json:"id"`
+		Name        *string            `json:"name"`
+		AcpCmd      *string            `json:"acp_command"`
+		ToolBudgets *model.ToolBudgets `json:"tool_budgets"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil || req.ID == "" {
+		return ""
+	}
+	label := "智能体运行框架 #" + req.ID
+	if h := model.GetHarness(req.ID); h != nil && h.Name != "" {
+		label = "智能体运行框架「" + h.Name + "」"
+	}
+	var what []string
+	if req.Name != nil {
+		what = append(what, "名称")
+	}
+	if req.AcpCmd != nil {
+		what = append(what, "启动命令")
+	}
+	if req.ToolBudgets != nil {
+		what = append(what, "工具预算（同一框架下所有专家共用）")
+	}
+	if len(what) == 0 {
+		return label
+	}
+	return label + "：" + strings.Join(what, "、")
 }
 
 // describeConfig 在改配置时列出具体改的是哪一段。
@@ -705,6 +757,11 @@ func describeMemoryWrite(r *http.Request) string {
 	if r.Method == http.MethodDelete {
 		// 记忆 id 是字符串（如 mem-20261217-abcd），不是纯数字，不能用 shortID。
 		if id := path.Base(strings.TrimSuffix(r.URL.Path, "/")); id != "" && id != "memory" {
+			if memorySubjectLookup != nil {
+				if subject, ok := memorySubjectLookup(id); ok && subject != "" {
+					return fmt.Sprintf("记忆「%s」（%s）", subject, id)
+				}
+			}
 			return "记忆 " + id
 		}
 	}

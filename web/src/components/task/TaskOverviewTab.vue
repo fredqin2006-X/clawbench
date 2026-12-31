@@ -28,9 +28,10 @@
            runtime. They are separate components because almost no field is
            shared — rendering one card for both produced a blank cron line and a
            meaningless "next run: none" on event tasks. -->
-      <TaskScheduleCard v-if="!isEventTriggered && !isEmailTriggered" :task="task" />
+      <TaskScheduleCard v-if="!isEventTriggered && !isEmailTriggered && !isWebhookTriggered" :task="task" />
       <TaskEventCard v-else-if="isEventTriggered" :task="task" />
-      <TaskMailCard v-else :task="task" />
+      <TaskMailCard v-else-if="isEmailTriggered" :task="task" />
+      <TaskWebhookCard v-else-if="isWebhookTriggered" :task="task" />
 
       <!-- Gating script card (collapsible). Shown only when the task has a
            script configured: an empty card would document a feature the task
@@ -66,6 +67,7 @@ import AgentIcon from '@/components/common/AgentIcon.vue'
 import TaskScheduleCard from '@/components/task/TaskScheduleCard.vue'
 import TaskEventCard from '@/components/task/TaskEventCard.vue'
 import TaskMailCard from '@/components/task/TaskMailCard.vue'
+import TaskWebhookCard from '@/components/task/TaskWebhookCard.vue'
 import TaskScriptCard from '@/components/task/TaskScriptCard.vue'
 import { useFilePathAnnotation } from '@/composables/useFilePathAnnotation.ts'
 import { useCodeLinkPreview, handleVerifiedFilePathClick } from '@/composables/useCodeLinkPreview.ts'
@@ -106,6 +108,7 @@ const taskHasScript = computed(() => !!((task.value.script as string) || '').tri
 // (the pre-event-task default the backend also assumes).
 const isEventTriggered = computed(() => (task.value.triggerMode as string) === 'event')
 const isEmailTriggered = computed(() => (task.value.triggerMode as string) === 'email')
+const isWebhookTriggered = computed(() => (task.value.triggerMode as string) === 'webhook')
 
 // In-chat mode: show which conversation the runs land in, so the task page
 // answers "where will the result appear" without opening the form.
@@ -373,60 +376,9 @@ async function handlePromptClick(event: MouseEvent) {
   white-space: nowrap;
 }
 
-/* Card chrome (.overview-card / .card-title / .card-toggle-btn / .card-chevron)
-   is global — see assets/task-overview-card.css. */
-
-.overview-divider {
-  height: 1px;
-  background: var(--border-color, #e5e5e5);
-  margin: var(--space-1) 0;
-}
-
-.overview-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-}
-
-.overview-row.highlight {
-  background: rgba(0, 102, 204, 0.05);
-  padding: var(--space-3);
-  border-radius: var(--radius-sm);
-  margin: calc(-2 * var(--dp)) calc(-6 * var(--dp));
-}
-
-.overview-row.highlight .overview-value {
-  color: var(--accent-color, #0066cc);
-  font-weight: var(--font-weight-medium);
-}
-
-.overview-label {
-  font-size: var(--font-size-sm);
-  color: var(--text-secondary, #666);
-  flex-shrink: 0;
-}
-
-.overview-value {
-  font-size: var(--font-size-md);
-  color: var(--text-primary, #1a1a1a);
-  text-align: right;
-  overflow-wrap: break-word;
-}
-
-.overview-value.font-mono {
-  font-family: var(--font-mono);
-  background: var(--bg-primary, #fff);
-  padding: var(--space-1) var(--space-3);
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border-color, #e5e5e5);
-  font-size: var(--font-size-sm);
-}
-
-.overview-subtext {
-  font-size: var(--font-size-xs);
-  color: var(--text-muted, #999);
-}
+/* Card chrome and overview rows (.overview-card / .card-title / .overview-row
+   / .overview-label / .overview-value) are global — see
+   assets/task-overview-card.css. */
 
 /* Prompt card */
 /* Use global .markdown-body styles */

@@ -70,7 +70,7 @@
 import { ref, watch, nextTick, onBeforeUnmount, computed } from 'vue'
 import { X } from 'lucide-vue-next'
 import i18n from '@/i18n'
-import { registerBackHandler, PRIORITY_OVERLAY } from '@/composables/useBackHandler'
+import { registerBackHandler } from '@/composables/useBackHandler'
 import { getWideScreenState } from '@/composables/useWideScreenLayout'
 import { useTabPanelScope } from '@/composables/tabPanelScope'
 import { isOverlayScopeAttached, useOverlayScope } from '@/composables/overlayScope'
@@ -128,7 +128,7 @@ const props = defineProps({
   },
 })
 
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'back'])
 
 const closeLabel = computed(() => i18n.global.t('common.close'))
 
@@ -219,20 +219,27 @@ watch(() => props.closeGuard, (guard) => {
 
 function registerDrawerBackHandler() {
   const id = `bs-drawer-${instanceSeq}`
-  const priority = PRIORITY_OVERLAY + instanceSeq * 0.001
+  // Registered on open, unregistered on close — so within the `drawer` tier the
+  // registration order IS the open order, which is also the paint order
+  // (drawerStack). No per-instance priority number is needed.
   unregisterBack = registerBackHandler({
     id,
     canGoBack: () => sheetOpen.value && !leaving.value,
     goBack: () => {
       // Drill-down drawers may customize the back gesture to emit an event
       // (e.g. "back") that returns to the parent drawer instead of closing.
+      //
+      // That is a level change INSIDE the drawer, not a close: the sheet stays
+      // on screen, so it must not play the 250ms slide-down + fade-out first
+      // (it would slide away and then slide back up for the new view). Only a
+      // real close animates.
       if (props.backEvent) {
-        handleClose(props.backEvent)
+        emit(props.backEvent)
       } else {
         handleClose()
       }
     },
-    priority,
+    tier: 'drawer',
   })
 }
 
@@ -266,8 +273,16 @@ function handleEscapeKey(e) {
  * stays inert. Interactive elements inside the header slot must `@click.stop`
  * so they do not bubble here (all current consumers do).
  */
-function handleHeaderClick() {
+function handleHeaderClick(e) {
   if (isWideScreen.value) return
+  // Interactive controls inside the header (e.g. the project/global scope
+  // switch) handle their own click; treating it as a header tap closed the
+  // whole drawer on narrow screens.
+  const target = e?.target
+  if (target && typeof target.closest === 'function' &&
+      target.closest('button, a, input, select, textarea, [role="tab"], [role="button"]')) {
+    return
+  }
   handleClose()
 }
 

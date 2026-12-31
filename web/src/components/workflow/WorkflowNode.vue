@@ -1,5 +1,6 @@
 <template>
-  <Handle type="target" :position="Position.Left" class="wf-handle wf-handle-in" />
+  <!-- 竖向布局：上游从顶部进、往下从底部出；自环另用右侧句柄，免得和主出口抢位置。 -->
+  <Handle type="target" :position="Position.Top" class="wf-handle wf-handle-in" />
   <div class="wf-node" :class="[`is-${status || 'idle'}`, { 'is-selected': selected, 'has-error': hasError, 'wf-running-surface': status === 'running', 'wf-waiting-surface': isWaiting }]">
     <i v-if="status === 'running'" class="wf-running-sheen" aria-hidden="true"></i>
     <div class="wf-node-head">
@@ -20,10 +21,10 @@
       </span>
     </div>
   </div>
-  <Handle type="source" :position="Position.Right" class="wf-handle wf-handle-out" />
+  <Handle type="source" :position="Position.Bottom" class="wf-handle wf-handle-out" />
   <Handle
     type="source"
-    :position="Position.Bottom"
+    :position="Position.Right"
     :id="SELF_LOOP_CONDITION_HANDLE"
     class="wf-handle wf-handle-loop"
   />
@@ -34,9 +35,11 @@
  * Canvas node. Visual only: selection, run colour and the error dot are
  * derived from props; the inspector owns editing.
  *
- * A separate source handle at the bottom (`loop`) exists so a self-loop can be
+ * A separate source handle on the right (`loop`) exists so a self-loop can be
  * drawn without covering the outgoing line; Vue Flow requires an explicit
  * handle pair for from === to.
+ *
+ * Handles follow the vertical layout: target on top, source at the bottom.
  */
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -100,11 +103,6 @@ function avatarOf(id: string) {
   box-shadow: 0 0 0 1px var(--accent-color);
 }
 
-.wf-node.has-error {
-  /* 有错误信息：跟失败态同一套——中性边框 + 左侧红竖条，不整圈红。 */
-  border-left: calc(3 * var(--dp)) solid var(--color-danger, #d33);
-}
-
 .wf-node.is-running {
   border-color: var(--color-warning, #e08a00);
 }
@@ -113,8 +111,8 @@ function avatarOf(id: string) {
   border-color: var(--color-success, #2f9e44);
 }
 
-/* 失败态的外形（左侧红竖条）在全局 workflow-status.css 里声明一次；
-   这里不能再写 border-color，否则简写会把它重置回中性色。 */
+/* 失败态与带错误的节点外形（淡红描边 / 淡红底）在全局 workflow-status.css
+   里声明一次；这里不能再写 border-color，否则简写会把它重置回中性色。 */
 
 .wf-node.is-skipped {
   border-style: dashed;

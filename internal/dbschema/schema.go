@@ -478,6 +478,8 @@ CREATE TABLE IF NOT EXISTS providers (
 	deployment TEXT NOT NULL DEFAULT '',
 	backend TEXT NOT NULL DEFAULT '',
 	kind TEXT NOT NULL DEFAULT 'custom',
+	model_windows TEXT NOT NULL DEFAULT '{}',
+	context_windows TEXT NOT NULL DEFAULT '{}',
 	created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 	updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -926,6 +928,7 @@ CREATE TABLE IF NOT EXISTS workflow_run_nodes (
     input_prompt TEXT NOT NULL DEFAULT '',
     output       TEXT NOT NULL DEFAULT '',
     error        TEXT NOT NULL DEFAULT '',
+    failure_kind TEXT NOT NULL DEFAULT '',
     started_at   DATETIME NOT NULL DEFAULT '',
     finished_at  DATETIME NOT NULL DEFAULT '',
     origin       TEXT NOT NULL DEFAULT ''

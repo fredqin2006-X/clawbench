@@ -11,7 +11,9 @@
     :open="open"
     :title="dialogTitle"
     auto
+    :back-event="view !== 'form' ? 'back' : undefined"
     @close="close"
+    @back="view = 'form'"
   >
     <template #header>
       <button
@@ -61,7 +63,7 @@
           <span class="provider-label">{{ t('settings.items.providerName') }}</span>
           <input
             v-model="draft.name"
-            class="provider-input"
+            class="form-input provider-input"
             data-role="name"
             :placeholder="t('settings.items.providerNamePlaceholder')"
           />
@@ -89,24 +91,24 @@
           <span class="provider-label">{{ t('settings.items.providerBaseUrl') }}</span>
           <input
             v-model="draft.baseUrl"
-            class="provider-input"
+            class="form-input provider-input"
             data-role="base-url"
             inputmode="url"
             autocapitalize="off"
             spellcheck="false"
             :placeholder="t('settings.items.providerBaseUrlPlaceholder')"
           />
-          <span class="provider-hint">{{ t('settings.items.providerBaseUrlHint') }}</span>
+          <span class="form-hint provider-hint">{{ t('settings.items.providerBaseUrlHint') }}</span>
         </label>
 
         <div class="provider-field">
           <span class="provider-label">{{ t('settings.items.providerAuthLabel') }}</span>
-          <select v-model="draft.authMode" class="provider-input provider-select" data-role="auth-mode">
+          <select v-model="draft.authMode" class="form-select provider-select" data-role="auth-mode">
             <option v-for="m in authModeOptions" :key="m.value" :value="m.value" :disabled="m.disabled">{{ m.label }}</option>
           </select>
           <!-- A protocol that cannot express the mode makes every turn fail, so an
                existing row in that state says so here instead of looking fine. -->
-          <div v-if="authModeUnsupported" class="provider-error" data-role="auth-mode-warning">
+          <div v-if="authModeUnsupported" class="form-error provider-error" data-role="auth-mode-warning">
             <AlertCircle :size="13" />
             <span>{{ t('settings.items.providerAuthUnsupported', { mode: draft.authMode, protocol: draft.protocol }) }}</span>
           </div>
@@ -133,7 +135,7 @@
               :value="keyValue"
               :type="showKey ? 'text' : 'password'"
               autocomplete="off"
-              class="provider-input provider-key-input"
+              class="form-input provider-input provider-key-input"
               data-role="api-key"
               :placeholder="provider ? t('settings.items.providerKeyKeep') : t('settings.items.providerKey')"
               @input="onKeyInput"
@@ -153,7 +155,7 @@
               <component :is="showKey ? EyeOff : Eye" :size="15" />
             </button>
           </div>
-          <div v-if="keyError" class="provider-error" data-role="key-error">
+          <div v-if="keyError" class="form-error provider-error" data-role="key-error">
             <AlertCircle :size="13" />
             <span>{{ keyError }}</span>
           </div>
@@ -189,14 +191,14 @@
       <section v-if="draft.protocol === 'openai'" class="provider-section" data-section="wire">
         <h3 class="provider-section-title">{{ t('settings.items.providerWireSection') }}</h3>
         <div class="provider-field">
-          <select v-model="draft.wireApi" class="provider-input provider-select" data-role="wire-api">
+          <select v-model="draft.wireApi" class="form-select provider-select" data-role="wire-api">
             <option value="responses">{{ t('settings.items.providerWireResponses') }}</option>
             <option value="chat">{{ t('settings.items.providerWireChat') }}</option>
           </select>
           <!-- Codex reads this from its config file at process start, so a live
                connection keeps the old value; without the note the change looks
                like it did nothing. -->
-          <span class="provider-hint">{{ t('settings.items.providerWireHint') }}</span>
+          <span class="form-hint provider-hint">{{ t('settings.items.providerWireHint') }}</span>
         </div>
       </section>
 
@@ -237,7 +239,7 @@
         <span>{{ connResult.message }}</span>
       </div>
 
-      <div v-if="errorMessage" class="provider-error">
+      <div v-if="errorMessage" class="form-error provider-error">
         <AlertCircle :size="13" />
         <span>{{ errorMessage }}</span>
       </div>
@@ -258,9 +260,11 @@
       :provider-id="provider?.id ?? null"
       :selected="draft.models"
       :default-model="draft.defaultModel"
+      :context-windows="draft.contextWindows"
       :probe="modelsProbe"
       @update:selected="onModelsSelected"
       @update:default-model="draft.defaultModel = $event"
+      @update:context-windows="draft.contextWindows = $event"
     />
 
     <template #footer>
@@ -314,9 +318,9 @@ import {
   Trash2,
 } from 'lucide-vue-next'
 import '@/assets/modal-footer-btn.css'
+import '@/assets/form-controls.css'
 import { apiGet, apiPost } from '@/utils/api'
 import { appLog } from '@/utils/appLog'
-import { registerBackHandler, PRIORITY_OVERLAY } from '@/composables/useBackHandler'
 import BottomSheet from '@/components/common/BottomSheet.vue'
 import ProviderIcon from '@/components/common/ProviderIcon.vue'
 import ProviderPresetPicker, { type PresetOption } from './ProviderPresetPicker.vue'
@@ -339,6 +343,8 @@ export interface ProviderRow {
   presetId?: string
   models?: string[]
   defaultModel?: string
+  /** Per-model context windows the user configured (id → tokens). */
+  contextWindows?: Record<string, number>
   hasKey: boolean
   agentCount: number
   /** Names of the agents bound to this provider (list endpoint fills it). */
@@ -357,6 +363,7 @@ export interface ProviderFormValue {
   clearApiKey: boolean
   models: string[]
   defaultModel: string
+  contextWindows: Record<string, number>
 }
 
 const props = defineProps<{
@@ -427,6 +434,7 @@ const draft = reactive({
   presetId: '',
   models: [] as string[],
   defaultModel: '',
+  contextWindows: {} as Record<string, number>,
 })
 
 const canSave = computed(() => draft.name.trim() !== '')
@@ -563,6 +571,7 @@ function resetFromProvider() {
   draft.presetId = p?.presetId ?? ''
   draft.models = [...(p?.models ?? [])]
   draft.defaultModel = p?.defaultModel ?? ''
+  draft.contextWindows = { ...(p?.contextWindows ?? {}) }
 }
 
 /** Reveal / re-hide the key. An edit with a stored key fetches it on first
@@ -635,29 +644,6 @@ watch(() => props.justCreated, (created) => {
   if (created) view.value = 'models'
 }, { immediate: true })
 
-// Android back / edge swipe: inside a picker it returns to the form instead of
-// closing the sheet.
-//
-// Priority: BottomSheet registers its own handler at `PRIORITY_OVERLAY +
-// instanceSeq * 0.001` (see drawerStack.ts — the seq is a module-level counter
-// that grows with every drawer mount), so `+ 0.5` outranks this sheet and any
-// drawer opened from inside it, and stays clear of `PRIORITY_OVERLAY + 1` where
-// PopupMenu, DialogOverlay and the remaining ModalDialogs live.
-let unregisterBack: (() => void) | null = null
-watch(() => props.open, (open) => {
-  if (open && !unregisterBack) {
-    unregisterBack = registerBackHandler({
-      id: 'provider-form-view',
-      canGoBack: () => view.value !== 'form',
-      goBack: () => { view.value = 'form' },
-      priority: PRIORITY_OVERLAY + 0.5,
-    })
-  } else if (!open && unregisterBack) {
-    unregisterBack()
-    unregisterBack = null
-  }
-}, { immediate: true })
-
 /** The three protocols are already their own names. */
 function protocolLabel(p: string): string {
   return p
@@ -691,6 +677,19 @@ function removeModel(id: string) {
   onModelsSelected(draft.models.filter((m) => m !== id))
 }
 
+// A model the user un-picked has no window to keep: drop it from the saved
+// map so a re-pick later does not silently resurrect a stale number.
+watch(
+  () => draft.models,
+  (ids) => {
+    const stale = Object.keys(draft.contextWindows).filter((id) => !ids.includes(id))
+    if (stale.length === 0) return
+    const next = { ...draft.contextWindows }
+    for (const id of stale) delete next[id]
+    draft.contextWindows = next
+  },
+)
+
 function submit() {
   if (!canSave.value || props.saving) return
   emit('submit', {
@@ -707,6 +706,7 @@ function submit() {
     clearApiKey: clearKey.value && draft.apiKey === '',
     models: [...draft.models],
     defaultModel: draft.defaultModel,
+    contextWindows: { ...draft.contextWindows },
   })
 }
 
@@ -821,33 +821,15 @@ function close() {
   color: var(--text-secondary);
 }
 .provider-input {
-  box-sizing: border-box;
-  width: 100%;
-  height: calc(34 * var(--dp));
-  padding: 0 var(--space-5);
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-sm);
-  background: var(--bg-primary);
-  color: var(--text-primary);
-  font-size: var(--font-size-lg);
   min-width: 0;
 }
-.provider-input:focus {
-  outline: none;
-  border-color: var(--accent-color);
-  box-shadow: 0 0 0 calc(2 * var(--dp)) var(--focus-ring);
-}
 .provider-select {
-  padding: 0 var(--space-3);
   cursor: pointer;
 }
 /* Segmented protocol switch: three values that used to hide behind a <select>
    even though the protocol decides which other fields exist. */
 /* Muted explanatory line under a control. */
 .provider-hint {
-  font-size: var(--font-size-sm);
-  line-height: var(--line-height-normal);
-  color: var(--text-muted);
   overflow-wrap: anywhere;
 }
 
@@ -856,7 +838,7 @@ function close() {
   position: relative;
   display: flex;
   align-self: stretch;
-  height: calc(34 * var(--dp));
+  height: var(--form-control-height);
 }
 .provider-key-field > .provider-input {
   flex: 1;
@@ -1031,7 +1013,6 @@ function close() {
 }
 
 /* ── Messages ── */
-.provider-error,
 .provider-note {
   display: flex;
   align-items: flex-start;
@@ -1041,7 +1022,9 @@ function close() {
   overflow-wrap: anywhere;
 }
 .provider-error {
-  color: var(--color-red);
+  align-items: flex-start;
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
 }
 .provider-note--ok {
   color: var(--color-green);

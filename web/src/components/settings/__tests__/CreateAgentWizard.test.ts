@@ -336,4 +336,38 @@ describe('CreateAgentWizard', () => {
 
     expect(mockDeleteAgent).not.toHaveBeenCalled()
   })
+
+  // The drawer shell hands a back press to the wizard as `back` (see
+  // SettingsCategory.onDetailBack). Without that the press closed the whole
+  // drawer, and onBeforeUnmount then deleted the agent row created on entering
+  // the last step — the user only meant to go back one step.
+  it('steps back one step on a back press instead of closing', async () => {
+    const wrapper = mountWizard({ harnessId: 'claude' })
+    await flushPromises()
+
+    await wrapper.find('[data-field="name"]').setValue('Draft')
+    await wrapper.find('[data-action="wizard-next"]').trigger('click')
+    await flushPromises()
+    // Now on the last step, with the agent row already created.
+    expect((wrapper.vm as any).currentStep()).toBe(2)
+
+    await (wrapper.vm as any).backStep()
+    await flushPromises()
+
+    expect((wrapper.vm as any).currentStep()).toBe(1)
+    // The row survives: the user did not close the wizard.
+    wrapper.unmount()
+    await flushPromises()
+    expect(mockDeleteAgent).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports the step it is on, so the shell can decide whether to step back or close', async () => {
+    const wrapper = mountWizard({ harnessId: 'claude' })
+    await flushPromises()
+
+    // A preselected harness skips the harness step, so the wizard opens on
+    // index 1 — `currentStep() > 0` is what makes SettingsCategory.onDetailBack
+    // step back (matching the visible 「上一步」 button) instead of closing.
+    expect((wrapper.vm as any).currentStep()).toBe(1)
+  })
 })

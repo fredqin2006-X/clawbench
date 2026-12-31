@@ -102,7 +102,7 @@ func MoveSessionToProject(sessionID, targetProjectPath string, targetProjectID i
 		return false, err
 	}
 	if sessionType != store.SessionTypeChat && sessionType != store.SessionTypeGroup &&
-		sessionType != store.SessionTypeWorkflow {
+		sessionType != store.SessionTypeWorkflow && sessionType != store.SessionTypeWorkflowCron {
 		return false, nil
 	}
 	if currentProjectID == targetProjectID {
@@ -119,7 +119,7 @@ func MoveSessionToProject(sessionID, targetProjectPath string, targetProjectID i
 	if sessionType == store.SessionTypeGroup {
 		return moveGroupToProject(sessionID, targetProjectID, sortOrder)
 	}
-	if sessionType == store.SessionTypeWorkflow {
+	if sessionType == store.SessionTypeWorkflow || sessionType == store.SessionTypeWorkflowCron {
 		return moveWorkflowRunToProject(sessionID, targetProjectID, sortOrder)
 	}
 	return moveChatToProject(sessionID, targetProjectID, sortOrder)

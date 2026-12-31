@@ -33,6 +33,7 @@ vi.mock('vue-i18n', () => ({
       'sessionSearch.typeAll': 'All',
       'sessionSearch.typeChat': 'Chat',
       'sessionSearch.typeGroup': 'Group',
+      'sessionSearch.typeWorkflow': 'Workflow',
       'sessionSearch.typeTask': 'Task',
       'group.hostMode': 'Host mode',
       'group.freeMode': 'Free mode',
@@ -58,6 +59,13 @@ vi.mock('@/utils/appLog', () => ({
   appLog: { d: vi.fn(), i: vi.fn(), w: vi.fn(), e: vi.fn() },
 }))
 
+// The drawer reads store.state.projectRoot to mark the current project's tag
+// in cross-project ("all" scope) results. Mocking the store keeps its heavy
+// module graph (api → i18n → createI18n) out of this suite.
+vi.mock('@/stores/app', () => ({
+  store: { state: { projectRoot: '/work/current' } },
+}))
+
 vi.mock('@/utils/format', () => ({
   formatRelativeTime: (d: string) => d || 'now',
 }))
@@ -79,7 +87,6 @@ vi.mock('@/composables/useMarkdownRenderer.ts', () => ({
 
 vi.mock('@/composables/useBackHandler', () => ({
   registerBackHandler: () => vi.fn(),
-  PRIORITY_OVERLAY: 1000,
 }))
 
 const mockClear = vi.fn()
@@ -162,6 +169,7 @@ function createState(overrides = {}) {
     archivedFilter: 'all' as const,
     typeFilter: 'all' as const,
     sortOrder: 'relevance' as const,
+    scope: 'project' as const,
     timeRange: 'all' as const,
     customFrom: '',
     customTo: '',
@@ -345,10 +353,10 @@ describe('SessionSearchDrawer', () => {
     expect(emitted![0][1]).toBe(1) // sampleResult.chunks[0].message_id
   })
 
-  it('hides the chunk jump on an archived session', async () => {
-    // Opening an archived session 404s (the history endpoint filters them out),
-    // and the chat panel's recovery branch then silently opens a DIFFERENT
-    // session. The footer already swaps "Open" for "Resume"; the jump follows.
+  it('keeps the chunk jump on an archived session', async () => {
+    // Archived sessions now open in the read-only chat shell
+    // (GET /api/ai/chat?include_archived=1), so jumping to a match works there
+    // too — the jump is no longer hidden for them.
     const archivedResult = { ...sampleResult, archived: true }
     mockSearchState.mockReturnValue(createState({ query: 'test', results: [archivedResult] }))
     const wrapper = mountDrawer()
@@ -358,7 +366,7 @@ describe('SessionSearchDrawer', () => {
     await flushPromises()
 
     expect(wrapper.find('.detail-chunk').exists()).toBe(true)
-    expect(wrapper.find('.detail-chunk-jump').exists()).toBe(false)
+    expect(wrapper.find('.detail-chunk-jump').exists()).toBe(true)
   })
 
   it('hides the chunk jump for browse previews (not a search hit)', async () => {
@@ -402,7 +410,7 @@ describe('SessionSearchDrawer', () => {
     await flushPromises()
     instance.update()
 
-    expect(mockFetchFirstMessage).toHaveBeenCalledWith('s1')
+    expect(mockFetchFirstMessage).toHaveBeenCalledWith('s1', '/tmp')
     expect(wrapper.find('.detail-page').exists()).toBe(true)
     expect(wrapper.find('.detail-chunk').exists()).toBe(true)
   })
@@ -555,21 +563,34 @@ describe('SessionSearchDrawer', () => {
     expect(wrapper.emitted('resume')).toBeFalsy()
   })
 
-  it('emits resume for archived session from detail view', async () => {
+  it('emits open for archived session from detail view (view, not restore)', async () => {
+    // 归档会话的主按钮是「查看」：直接进只读壳，不恢复（恢复是次按钮，见下）。
     const archivedResult = { ...sampleResult, archived: true }
     mockSearchState.mockReturnValue(createState({ query: 'test', results: [archivedResult] }))
 
     const wrapper = mountDrawer()
-    // Drill down via internal ref
     const instance = (wrapper.vm as any).$
     instance.setupState.selectedSession = archivedResult
     instance.update()
     await flushPromises()
 
-    // Click resume button (archived session)
     await wrapper.find('.fbtn-primary').trigger('click')
+    expect(wrapper.emitted('open')).toBeTruthy()
+    expect(wrapper.emitted('resume')).toBeFalsy()
+  })
+
+  it('emits resume for archived session from the secondary button', async () => {
+    const archivedResult = { ...sampleResult, archived: true }
+    mockSearchState.mockReturnValue(createState({ query: 'test', results: [archivedResult] }))
+
+    const wrapper = mountDrawer()
+    const instance = (wrapper.vm as any).$
+    instance.setupState.selectedSession = archivedResult
+    instance.update()
+    await flushPromises()
+
+    await wrapper.find('[data-action="session-search-resume"]').trigger('click')
     expect(wrapper.emitted('resume')).toBeTruthy()
-    expect(wrapper.emitted('open')).toBeFalsy()
   })
 
   it('shows destroy button only for archived session in detail view', async () => {
@@ -753,25 +774,102 @@ describe('SessionSearchDrawer', () => {
     expect(mockSetQuery).not.toHaveBeenCalled()
   })
 
-  it('renders archive, sort and type dropdown triggers on the search row', () => {
+  it('renders scope, archive, sort and type dropdown triggers on the search row', () => {
     const wrapper = mountDrawer()
     const triggers = wrapper.findAll('.filter-dropdown-btn')
-    expect(triggers).toHaveLength(4)
-    // Triggers: mode / archive / sort / type. Defaults: Hybrid / All / Relevance / All.
+    expect(triggers).toHaveLength(5)
+    // Triggers: mode / scope / archive / sort / type.
+    // Defaults: Hybrid / project scope / All / Relevance / All.
     expect(triggers[0].text()).toContain('Hybrid')
-    expect(triggers[1].text()).toContain('All')
-    expect(triggers[2].text()).toContain('Relevance')
-    expect(triggers[3].text()).toContain('All')
+    expect(triggers[1].text()).toContain('sessionSearch.scopeProject')
+    expect(triggers[2].text()).toContain('All')
+    expect(triggers[3].text()).toContain('Relevance')
+    expect(triggers[4].text()).toContain('All')
     // Mode trigger is never highlighted; the filters are when non-default.
     expect(triggers[0].classes()).not.toContain('filter-active')
     expect(triggers[1].classes()).not.toContain('filter-active')
     expect(triggers[2].classes()).not.toContain('filter-active')
     expect(triggers[3].classes()).not.toContain('filter-active')
+    expect(triggers[4].classes()).not.toContain('filter-active')
+  })
+
+  // ── Project scope (issue #883) ──
+  it('opens the scope dropdown and lists the two options', async () => {
+    const wrapper = mountDrawer()
+    await wrapper.find('[data-role="search-scope-trigger"]').trigger('click')
+    const items = wrapper.findAll('.filter-menu-item')
+    expect(items.map(i => i.text())).toEqual(['sessionSearch.scopeProject', 'sessionSearch.scopeAll'])
+  })
+
+  it('applies the all-projects scope via the dropdown and highlights the trigger', async () => {
+    const state = createState({ query: 'deploy' })
+    mockSearchState.mockReturnValue(state)
+    const wrapper = mountDrawer()
+
+    await wrapper.find('[data-role="search-scope-trigger"]').trigger('click')
+    await wrapper.findAll('.filter-menu-item')[1].trigger('click')
+    expect(mockSetFilters).toHaveBeenCalledWith({ scope: 'all' })
+  })
+
+  it('highlights the scope trigger when all projects is active', () => {
+    mockSearchState.mockReturnValue(createState({ scope: 'all' }))
+    const wrapper = mountDrawer()
+    const trigger = wrapper.find('[data-role="search-scope-trigger"]')
+    expect(trigger.classes()).toContain('filter-active')
+    expect(trigger.text()).toContain('sessionSearch.scopeAll')
+  })
+
+  it('does not re-search when choosing the already-active scope', async () => {
+    mockSearchState.mockReturnValue(createState({ scope: 'project' }))
+    const wrapper = mountDrawer()
+    await wrapper.find('[data-role="search-scope-trigger"]').trigger('click')
+    await wrapper.findAll('.filter-menu-item')[0].trigger('click')
+    expect(mockSetFilters).not.toHaveBeenCalled()
+  })
+
+  it('shows the project tag on rows only in all-projects scope', () => {
+    mockSearchState.mockReturnValue(createState({ query: 'test', results: [sampleResult], scope: 'all' }))
+    const wrapper = mountDrawer()
+    const tag = wrapper.find('.session-search-item-project')
+    expect(tag.exists()).toBe(true)
+    expect(tag.text()).toBe('tmp')
+    expect(tag.attributes('title')).toBe('/tmp')
+    // The current project's tag gets the solid border and bolder label (projectTagStyle current=true).
+    expect(tag.attributes('style')).toContain('background')
+
+    mockSearchState.mockReturnValue(createState({ query: 'test', results: [sampleResult], scope: 'project' }))
+    const projectScopeWrapper = mountDrawer()
+    expect(projectScopeWrapper.find('.session-search-item-project').exists()).toBe(false)
+  })
+
+  it('shows the project tag in the detail meta bar in all-projects scope', async () => {
+    const result = { ...sampleResult, project_path: '/work/other' }
+    mockSearchState.mockReturnValue(createState({ query: 'test', results: [result], scope: 'all' }))
+    const wrapper = mountDrawer()
+    const instance = (wrapper.vm as any).$
+    instance.setupState.selectedSession = result
+    instance.update()
+    await flushPromises()
+
+    const tag = wrapper.find('.detail-meta-bar .session-search-item-project')
+    expect(tag.exists()).toBe(true)
+    expect(tag.text()).toBe('other')
+  })
+
+  it('passes the session project_path to the first-message preview fetch', async () => {
+    const result = { ...sampleResult, project_path: '/work/other' }
+    mockSearchState.mockReturnValue(createState({ query: '', results: [result], searchMode: 'recent' }))
+    mockFetchFirstMessage.mockResolvedValue(null)
+    const wrapper = mountDrawer()
+    const instance = (wrapper.vm as any).$
+    instance.setupState.selectSession(result)
+    await flushPromises()
+    expect(mockFetchFirstMessage).toHaveBeenCalledWith('s1', '/work/other')
   })
 
   it('opens the archive dropdown and lists the three options', async () => {
     const wrapper = mountDrawer()
-    await wrapper.findAll('.filter-dropdown-btn')[1].trigger('click')
+    await wrapper.findAll('.filter-dropdown-btn')[2].trigger('click')
     const items = wrapper.findAll('.filter-menu-item')
     expect(items.map(i => i.text())).toEqual(['All', 'Active', 'Archived'])
   })
@@ -781,7 +879,7 @@ describe('SessionSearchDrawer', () => {
     mockSearchState.mockReturnValue(state)
     const wrapper = mountDrawer()
 
-    await wrapper.findAll('.filter-dropdown-btn')[1].trigger('click')
+    await wrapper.findAll('.filter-dropdown-btn')[2].trigger('click')
     await wrapper.findAll('.filter-menu-item')[2].trigger('click')
     expect(mockSetFilters).toHaveBeenCalledWith({ archived: 'archived' })
   })
@@ -790,7 +888,7 @@ describe('SessionSearchDrawer', () => {
     mockSearchState.mockReturnValue(createState({ archivedFilter: 'all' }))
     const wrapper = mountDrawer()
 
-    await wrapper.findAll('.filter-dropdown-btn')[1].trigger('click')
+    await wrapper.findAll('.filter-dropdown-btn')[2].trigger('click')
     await wrapper.findAll('.filter-menu-item')[0].trigger('click')
     expect(mockSetFilters).not.toHaveBeenCalled()
   })
@@ -798,14 +896,14 @@ describe('SessionSearchDrawer', () => {
   it('highlights the archive trigger when a non-default filter is active', () => {
     mockSearchState.mockReturnValue(createState({ archivedFilter: 'archived' }))
     const wrapper = mountDrawer()
-    const trigger = wrapper.findAll('.filter-dropdown-btn')[1]
+    const trigger = wrapper.findAll('.filter-dropdown-btn')[2]
     expect(trigger.classes()).toContain('filter-active')
     expect(trigger.text()).toContain('Archived')
   })
 
   it('opens the sort dropdown and lists the three options', async () => {
     const wrapper = mountDrawer()
-    await wrapper.findAll('.filter-dropdown-btn')[2].trigger('click')
+    await wrapper.findAll('.filter-dropdown-btn')[3].trigger('click')
     const items = wrapper.findAll('.filter-menu-item')
     expect(items.map(i => i.text())).toEqual(['Relevance', 'Newest', 'Oldest'])
   })
@@ -815,7 +913,7 @@ describe('SessionSearchDrawer', () => {
     mockSearchState.mockReturnValue(state)
     const wrapper = mountDrawer()
 
-    await wrapper.findAll('.filter-dropdown-btn')[2].trigger('click')
+    await wrapper.findAll('.filter-dropdown-btn')[3].trigger('click')
     await wrapper.findAll('.filter-menu-item')[2].trigger('click')
     expect(mockSetFilters).toHaveBeenCalledWith({ sort: 'oldest' })
   })
@@ -824,26 +922,26 @@ describe('SessionSearchDrawer', () => {
     mockSearchState.mockReturnValue(createState({ sortOrder: 'relevance' }))
     const wrapper = mountDrawer()
 
-    await wrapper.findAll('.filter-dropdown-btn')[2].trigger('click')
+    await wrapper.findAll('.filter-dropdown-btn')[3].trigger('click')
     await wrapper.findAll('.filter-menu-item')[0].trigger('click')
     expect(mockSetFilters).not.toHaveBeenCalled()
   })
 
   // ── Session type filter ──
-  it('opens the type dropdown and lists the four options', async () => {
+  it('opens the type dropdown and lists the five options', async () => {
     const wrapper = mountDrawer()
-    await wrapper.findAll('.filter-dropdown-btn')[3].trigger('click')
+    await wrapper.findAll('.filter-dropdown-btn')[4].trigger('click')
     const items = wrapper.findAll('.filter-menu-item')
-    expect(items.map(i => i.text())).toEqual(['All', 'Chat', 'Group', 'Task'])
+    expect(items.map(i => i.text())).toEqual(['All', 'Chat', 'Group', 'Workflow', 'Task'])
   })
 
   it('applies the type filter via the dropdown', async () => {
     mockSearchState.mockReturnValue(createState({ query: 'test' }))
     const wrapper = mountDrawer()
 
-    // Type options are All / Chat / Group / Task, so Task is the 4th item.
-    await wrapper.findAll('.filter-dropdown-btn')[3].trigger('click')
-    await wrapper.findAll('.filter-menu-item')[3].trigger('click')
+    // Type options are All / Chat / Group / Workflow / Task, so Task is the 5th item.
+    await wrapper.findAll('.filter-dropdown-btn')[4].trigger('click')
+    await wrapper.findAll('.filter-menu-item')[4].trigger('click')
     expect(mockSetFilters).toHaveBeenCalledWith({ type: 'task' })
   })
 
@@ -851,17 +949,37 @@ describe('SessionSearchDrawer', () => {
     mockSearchState.mockReturnValue(createState({ query: 'test' }))
     const wrapper = mountDrawer()
 
-    await wrapper.findAll('.filter-dropdown-btn')[3].trigger('click')
-    // Group sits between Chat and Task.
+    await wrapper.findAll('.filter-dropdown-btn')[4].trigger('click')
+    // Group sits between Chat and Workflow.
     await wrapper.findAll('.filter-menu-item')[2].trigger('click')
     expect(mockSetFilters).toHaveBeenCalledWith({ type: 'group' })
+  })
+
+  it('offers a dedicated Workflow type option and applies it', async () => {
+    mockSearchState.mockReturnValue(createState({ query: 'test' }))
+    const wrapper = mountDrawer()
+
+    await wrapper.findAll('.filter-dropdown-btn')[4].trigger('click')
+    // Workflow sits between Group and Task.
+    await wrapper.findAll('.filter-menu-item')[3].trigger('click')
+    expect(mockSetFilters).toHaveBeenCalledWith({ type: 'workflow' })
+  })
+
+  it('labels a workflow node session "Workflow" with its own badge class', () => {
+    const nodeResult = { ...sampleResult, session_id: 's4', session_type: 'workflow_node' }
+    mockSearchState.mockReturnValue(createState({ query: 'test', results: [nodeResult] }))
+    const wrapper = mountDrawer()
+
+    const badge = wrapper.find('.session-search-item-type')
+    expect(badge.text()).toBe('Workflow')
+    expect(badge.classes()).toContain('session-search-item-type-workflow_node')
   })
 
   it('does not re-apply the type filter when choosing the already-active option', async () => {
     mockSearchState.mockReturnValue(createState({ typeFilter: 'all' }))
     const wrapper = mountDrawer()
 
-    await wrapper.findAll('.filter-dropdown-btn')[3].trigger('click')
+    await wrapper.findAll('.filter-dropdown-btn')[4].trigger('click')
     await wrapper.findAll('.filter-menu-item')[0].trigger('click')
     expect(mockSetFilters).not.toHaveBeenCalled()
   })
@@ -869,7 +987,7 @@ describe('SessionSearchDrawer', () => {
   it('highlights the type trigger when a non-default type is active', () => {
     mockSearchState.mockReturnValue(createState({ typeFilter: 'task' }))
     const wrapper = mountDrawer()
-    const trigger = wrapper.findAll('.filter-dropdown-btn')[3]
+    const trigger = wrapper.findAll('.filter-dropdown-btn')[4]
     expect(trigger.classes()).toContain('filter-active')
     expect(trigger.text()).toContain('Task')
   })
@@ -1095,7 +1213,7 @@ describe('SessionSearchDrawer', () => {
     await flushPromises()
     instance.update()
 
-    expect(mockFetchFirstMessage).toHaveBeenCalledWith('s1')
+    expect(mockFetchFirstMessage).toHaveBeenCalledWith('s1', '/tmp')
     expect(wrapper.find('.detail-chunk').exists()).toBe(true)
   })
 

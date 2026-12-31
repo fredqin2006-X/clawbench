@@ -518,10 +518,9 @@ const props = defineProps({
    *  Set by the public share page — a reader can legitimately copy text, read a
    *  message's model/token metadata and pick a reading mode.
    *
-   *  Deliberately SEPARATE from `readOnly` so BtwAnswerDrawer and
-   *  TaskExecDetail (which pass readOnly for the same anonymity reasons but
-   *  have no use for the bar) keep their all-actions-hidden behaviour.
-   *  Ignored when `readOnly` is false. */
+   *  Deliberately SEPARATE from `readOnly` so a host that passes readOnly for
+   *  anonymity reasons but has no use for the bar keeps its all-actions-hidden
+   *  behaviour. Ignored when `readOnly` is false. */
   allowLocalActions: { type: Boolean, default: false },
   /** Resolves a group-chat speaker (msg.agentId = member row id) to
    *  { name, backend, avatar, agentName }. Returns null outside a group / when
@@ -2077,7 +2076,8 @@ onBeforeUnmount(() => {
 
 .chat-system-row--prompt:hover {
   color: var(--text-secondary);
-  background: color-mix(in srgb, var(--text-muted) 18%, transparent);
+  /* background-color（不是 background）：简写会把只读壳的斜纹 background-image 抹掉。 */
+  background-color: color-mix(in srgb, var(--text-muted) 18%, transparent);
 }
 
 .chat-system-chevron {
@@ -2105,5 +2105,31 @@ onBeforeUnmount(() => {
 
 .prompt-detail-md > :last-child {
   margin-bottom: 0;
+}
+
+
+/* ── 只读壳的纹理：只给归档会话（archived）的 45° 灰色斜纹 ──
+   （docs/plans/2026-12-27-session-readonly-shell-design.md 第 7 节）
+   归档会话靠底纹区分，底纹铺在**消息气泡与系统行**上（消息区背景不铺：用户口径
+   「把条纹放到消息上面，那个背景就不要」）。定时任务执行不铺纹理，它靠消息区
+   的纯色淡底区分（ChatMessageList.vue）。
+   色相跟主题的中性灰 --text-muted 走；用户气泡底色深（--user-msg-color），
+   色相先混 20% 白提亮再以 16% 铺上去 —— 直接混在深底上对比度 1.0 看不见。
+   放在全局样式块：.msg-card 是本组件渲染的节点，按祖先 .chat-readonly-shell 收口。 */
+.chat-readonly-shell[data-readonly-mode="archived"] .chat-message.assistant .msg-card,
+.chat-readonly-shell[data-readonly-mode="archived"] .chat-system-row {
+  background-image: repeating-linear-gradient(
+    45deg,
+    transparent 0 6px,
+    color-mix(in srgb, var(--text-muted, #6c757d) 12%, transparent) 6px 12px
+  );
+}
+
+.chat-readonly-shell[data-readonly-mode="archived"] .chat-message.user .msg-card {
+  background-image: repeating-linear-gradient(
+    45deg,
+    transparent 0 6px,
+    color-mix(in srgb, color-mix(in srgb, var(--text-muted, #6c757d) 20%, white) 16%, transparent) 6px 12px
+  );
 }
 </style>

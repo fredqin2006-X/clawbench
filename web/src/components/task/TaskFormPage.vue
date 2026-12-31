@@ -146,8 +146,43 @@
             <button class="preset-btn" :class="{ active: form.triggerMode === 'email' }" @click="form.triggerMode = 'email'">
               {{ t('task.form.triggerEmail') }}
             </button>
+            <button class="preset-btn" :class="{ active: form.triggerMode === 'webhook' }" @click="form.triggerMode = 'webhook'">
+              {{ t('task.form.triggerWebhook') }}
+            </button>
           </div>
         </div>
+
+        <!-- Webhook configuration (webhook mode). The URL is the task's
+             address: the server generates the token on create, and the form
+             shows the ready-to-paste URL once the task exists. -->
+        <template v-if="form.triggerMode === 'webhook'">
+          <div class="form-group">
+            <label class="form-label">{{ t('task.form.webhookUrl') }}</label>
+            <template v-if="form.webhookToken">
+              <!-- Every address the server is reachable on, same widget the
+                   share dialogs use: copying the browser's own origin (often
+                   localhost) gives the sender a URL it cannot reach. -->
+              <ShareAddressList :links="webhookLinks">
+                <template #trailing>
+                  <button
+                    type="button"
+                    class="webhook-regen-btn"
+                    :title="t('task.form.webhookRegenerate')"
+                    :aria-label="t('task.form.webhookRegenerate')"
+                    :disabled="regenerating"
+                    @click="regenerateWebhookToken"
+                  >
+                    <LoadingIndicator v-if="regenerating" size="sm" inline />
+                    <RefreshCw v-else :size="14" />
+                  </button>
+                </template>
+              </ShareAddressList>
+              <div class="form-hint">{{ t('task.form.webhookUrlHint') }}</div>
+            </template>
+            <div v-else class="form-hint">{{ t('task.form.webhookUrlPending') }}</div>
+            <div class="form-hint">{{ t('task.form.webhookHint') }}</div>
+          </div>
+        </template>
 
         <!-- Email configuration (email mode) -->
         <template v-if="form.triggerMode === 'email'">
@@ -356,14 +391,7 @@
                is local, per the design guide's rule that components keep
                layout while the shared shape stays global. -->
           <label class="script-switch-row">
-            <span class="settings-item__switch">
-              <input
-                type="checkbox"
-                class="settings-item__switch-input"
-                v-model="scriptEnabled"
-              />
-              <span class="settings-item__switch-track"></span>
-            </span>
+            <SwitchControl v-model="scriptEnabled" />
             <span class="script-switch-label">{{ t('task.form.scriptEnabled') }}</span>
           </label>
           <div class="form-hint">{{ t('task.form.scriptHint') }}</div>
@@ -475,14 +503,14 @@
 import DateTimeField from '@/components/common/DateTimeField.vue'
 import { ref, computed, watch, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { AlertTriangle, ChevronDown, GitBranch, Info, Save } from 'lucide-vue-next'
+import { AlertTriangle, ChevronDown, GitBranch, Info, RefreshCw, Save } from 'lucide-vue-next'
 import TaskScriptEditor from '@/components/task/TaskScriptEditor.vue'
 import TaskBreadcrumb from '@/components/task/TaskBreadcrumb.vue'
 import AgentIcon from '@/components/common/AgentIcon.vue'
 import AgentSelectorDrawer from '@/components/common/AgentSelectorDrawer.vue'
 import MenuSelect from '@/components/common/MenuSelect.vue'
 import LoadingIndicator from '@/components/common/LoadingIndicator.vue'
-import { apiGet } from '@/utils/api'
+import { apiGet, apiPut } from '@/utils/api'
 import { appLog } from '@/utils/appLog'
 import { useAgents } from '@/composables/useAgents'
 import { useTaskForm } from '@/composables/useTaskForm.ts'
@@ -493,8 +521,16 @@ import { eventContextTemplateText, isRepoTargetedOnly } from '@/utils/forgeEvent
 import { gateScriptVarsFor } from '@/utils/gateScriptVars'
 import { humanizeCron } from '@/utils/format.ts'
 import '@/assets/modal-footer-btn.css'
+import '@/assets/form-controls.css'
+import SwitchControl from '@/components/common/SwitchControl.vue'
+import ShareAddressList from '@/components/common/ShareAddressList.vue'
+import { buildShareLinks } from '@/composables/useShareLinks'
+import { useTaskTab } from '@/composables/useTaskTab'
+import { useToast } from '@/composables/useToast'
 
 const { t, locale } = useI18n()
+const { loadTasks } = useTaskTab()
+const toast = useToast()
 
 const props = defineProps({
   mode: { type: String, default: 'create' },  // 'create' | 'edit'
@@ -703,6 +739,45 @@ watch(
     form.value.mailFolder = ''
   },
 )
+
+// ── Webhook trigger configuration ──
+// The token is generated server-side on create. The URL list is built by the
+// shared share-address helper (every reachable address, browser origin first),
+// so a URL copied on a localhost tab is not the only one offered.
+const webhookLinks = ref([])
+const regenerating = ref(false)
+
+watch(
+  () => form.value.webhookToken,
+  async (token) => {
+    if (!token) {
+      webhookLinks.value = []
+      return
+    }
+    webhookLinks.value = await buildShareLinks(`/api/webhook/tasks/${token}`)
+  },
+  { immediate: true },
+)
+
+async function regenerateWebhookToken() {
+  if (!form.value.id || regenerating.value) return
+  regenerating.value = true
+  try {
+    const res = await apiPut(`/api/tasks/${form.value.id}`, { action: 'regenerateWebhookToken' })
+    const token = res?.webhookToken
+    if (token) {
+      form.value.webhookToken = token
+      // The detail card reads the task from the store; refresh it so the new
+      // URL shows up there too (the old one is dead the moment it rotates).
+      await loadTasks()
+    }
+  } catch (e) {
+    appLog.w('TaskForm', 'regenerate webhook token failed', e)
+    toast.show(t('task.form.webhookRegenerateFailed'), { icon: 'warning', type: 'error' })
+  } finally {
+    regenerating.value = false
+  }
+}
 
 // ── Event trigger configuration ──
 // The event-type list mirrors the backend's validForgeEventTypes set.
@@ -955,6 +1030,9 @@ function validateForm() {
   } else if (form.value.triggerMode === 'email') {
     // An email task must name the mailbox it watches.
     if (!form.value.mailAccountId) e.mailAccount = t('task.form.mailAccountRequired')
+  } else if (form.value.triggerMode === 'webhook') {
+    // A webhook task needs nothing beyond a name / agent / prompt: the server
+    // generates the token (the URL) on create.
   } else if (preset.value === 'custom' && !customCron.value.trim()) {
     e.cronExpr = t('task.form.cronRequired')
   }
@@ -1084,43 +1162,8 @@ onMounted(() => {
   color: var(--text-primary, #1a1a1a);
 }
 
-.form-group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-
 .prompt-group {
   flex: 1;
-}
-
-.form-label {
-  font-size: var(--font-size-sm);
-  font-weight: var(--font-weight-medium);
-  color: var(--text-secondary, #4b5563);
-}
-
-.required {
-  color: #ef4444;
-}
-
-.form-input,
-.form-textarea {
-  width: 100%;
-  padding: var(--space-4) var(--space-5);
-  border: 1px solid var(--border-color, #d1d5db);
-  border-radius: var(--radius-sm);
-  font-size: var(--font-size-md);
-  background: var(--bg-primary, #fff);
-  color: var(--text-primary, #1a1a1a);
-  box-sizing: border-box;
-  outline: none;
-  transition: all var(--duration-slow) ease;
-  font-family: inherit;
-}
-
-.form-input.font-mono {
-  font-family: var(--font-mono);
 }
 
 /* Gating-script switch row. Layout only: the switch's shape (44x26, thumb,
@@ -1240,18 +1283,6 @@ onMounted(() => {
   color: var(--text-secondary, #666);
 }
 
-.form-input:focus,
-.form-select:focus,
-.form-textarea:focus {
-  border-color: var(--accent-color, #0066cc);
-  box-shadow: 0 0 0 calc(3 * var(--dp)) rgba(0, 102, 204, 0.1);
-}
-
-.form-input::placeholder,
-.form-textarea::placeholder {
-  color: var(--text-muted, #9ca3af);
-}
-
 /* Agent display button */
 .agent-display {
   display: flex;
@@ -1336,11 +1367,6 @@ onMounted(() => {
   color: var(--text-muted, #9ca3af);
 }
 
-.form-textarea {
-  resize: vertical;
-  min-height: calc(80 * var(--dp));
-}
-
 .prompt-textarea {
   height: 100%;
   min-height: calc(280 * var(--dp));
@@ -1354,15 +1380,6 @@ onMounted(() => {
 .mail-attach-check {
   margin-top: var(--space-2, 4px);
 }
-.form-hint {
-  font-size: var(--font-size-xs);
-  color: var(--text-muted, #6b7280);
-}
-
-.form-hint.warning {
-  color: #ca8a04;
-}
-
 /* Read-only display of the project's bound repository. */
 .event-repo-readonly {
   display: flex;
@@ -1394,14 +1411,6 @@ onMounted(() => {
   font-size: var(--font-size-xs);
 }
 
-.form-error {
-  font-size: var(--font-size-xs);
-  color: #ef4444;
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-
 .form-error-general {
   background: rgba(239, 68, 68, 0.1);
   padding: var(--space-4) var(--space-5);
@@ -1410,6 +1419,27 @@ onMounted(() => {
 }
 
 /* Preset buttons */
+.webhook-regen-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(28 * var(--dp));
+  height: calc(28 * var(--dp));
+  border: none;
+  border-radius: var(--radius-md, 6px);
+  background: transparent;
+  color: var(--text-secondary, #666);
+  cursor: pointer;
+}
+.webhook-regen-btn:hover:not(:disabled) {
+  background: var(--bg-tertiary, #eef1f4);
+  color: var(--accent-color, #0066cc);
+}
+.webhook-regen-btn:disabled {
+  opacity: var(--opacity-muted, 0.5);
+  cursor: not-allowed;
+}
+
 .preset-buttons {
   display: flex;
   gap: var(--space-3);

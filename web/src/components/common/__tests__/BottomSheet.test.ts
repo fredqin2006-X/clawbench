@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { mount, VueWrapper } from '@vue/test-utils'
 import { nextTick, ref, h } from 'vue'
-import { handleBackNavigation, canNavigateBack, _resetHandlers, PRIORITY_OVERLAY } from '@/composables/useBackHandler'
+import { handleBackNavigation, canNavigateBack, _resetHandlers } from '@/composables/useBackHandler'
 import { _resetDrawerStack, _drawerStackSnapshot } from '@/utils/drawerStack'
 
 // BottomSheet imports useBackHandler directly — no mock needed for the core logic.
@@ -76,8 +76,11 @@ describe('BottomSheet back gesture', () => {
   it('back gesture emits the custom backEvent instead of close', () => {
     wrapper = mountSheet({ backEvent: 'back' })
     handleBackNavigation()
-    vi.advanceTimersByTime(300)
+    // A level change inside the drawer, not a close: the event fires at once,
+    // with no 250ms slide-down first (the sheet is staying on screen).
     expect(wrapper!.emitted('back')).toBeTruthy()
+    expect(wrapper!.emitted('close')).toBeFalsy()
+    vi.advanceTimersByTime(300)
     expect(wrapper!.emitted('close')).toBeFalsy()
   })
 
@@ -813,5 +816,35 @@ describe('BottomSheet open-order stacking', () => {
     expect(first.exists()).toBe(true)
     // Exactly the two live drawers remain — nothing leaked from the unmount.
     expect(_drawerStackSnapshot()).toHaveLength(2)
+  })
+})
+
+describe('BottomSheet narrow header taps', () => {
+  it('closes on a plain header tap but ignores clicks on interactive controls', async () => {
+    const wrapper = mount(BottomSheet, {
+      props: { open: true, title: 'Test' },
+      slots: {
+        header: () => h('div', { class: 'hdr-content' }, [
+          h('button', { class: 'hdr-btn' }, 'tap'),
+          h('div', { class: 'hdr-plain' }, 'plain'),
+        ]),
+      },
+      attachTo: document.body,
+    })
+    vi.useFakeTimers()
+    await nextTick()
+    const header = document.body.querySelector('.bs-header') as HTMLElement
+    const btn = document.body.querySelector('.hdr-btn') as HTMLElement
+    const plain = document.body.querySelector('.hdr-plain') as HTMLElement
+    expect(header).toBeTruthy()
+    btn.click()
+    await nextTick()
+    expect(wrapper.emitted('close')).toBeFalsy()
+    plain.click()
+    await nextTick()
+    vi.advanceTimersByTime(300)
+    expect(wrapper.emitted('close')).toBeTruthy()
+    vi.useRealTimers()
+    wrapper.unmount()
   })
 })

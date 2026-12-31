@@ -41,14 +41,32 @@ vi.mock('@/composables/useDialog.ts', () => ({
   useDialog: () => ({ confirm: mockDialogConfirm }),
 }))
 
-const mockOpenExecDetail = vi.fn()
 const mockLoadTasks = vi.fn()
+const mockRecordTaskJumpOrigin = vi.fn()
 vi.mock('@/composables/useTaskTab.ts', () => ({
   useTaskTab: () => ({
-    openExecDetail: mockOpenExecDetail,
     loadTasks: mockLoadTasks,
   }),
+  recordTaskJumpOrigin: () => mockRecordTaskJumpOrigin(),
 }))
+
+// 点开一条执行 = 切到那条会话（不再是独立的执行详情页）
+const mockSwitchSession = vi.fn()
+const mockOpenChatPanel = vi.fn()
+vi.mock('@/composables/useSessionIdentity.ts', () => ({
+  useSessionIdentity: () => ({
+    switchSession: (...args: unknown[]) => mockSwitchSession(...args),
+    openChatPanel: () => mockOpenChatPanel(),
+  }),
+}))
+
+// 宽/窄屏判定：窄屏才记跳转来源（见 openDetail）。
+const mockWideScreen = { value: false }
+vi.mock('@/composables/useWideScreenLayout.ts', () => ({
+  useWideScreenLayout: () => ({ isWideScreen: mockWideScreen }),
+}))
+function narrowScreen() { mockWideScreen.value = false }
+function wideScreen() { mockWideScreen.value = true }
 
 vi.mock('@/composables/useChatRender.ts', () => ({
   useChatRender: () => ({
@@ -77,7 +95,8 @@ beforeEach(() => {
   mockApiPut.mockReset()
   mockToastShow.mockReset()
   mockDialogConfirm.mockReset()
-  mockOpenExecDetail.mockReset()
+  mockSwitchSession.mockReset()
+  mockOpenChatPanel.mockReset()
 })
 
 afterEach(() => {
@@ -751,7 +770,46 @@ describe('useTaskHistory', () => {
     })
   })
 
-  describe('openDetail — ISS-015: locallyReadIds', () => {
+  describe('openDetail — the return target for the session it opens', () => {
+    it('records the task panel as the jump origin on a narrow screen', async () => {
+      // The session opens in the chat panel, which on a narrow screen switches
+      // the tab away from the task detail. Without the origin, Back fell through
+      // to "swipe again to exit the app".
+      narrowScreen()
+      mockRecordTaskJumpOrigin.mockClear()
+      const { history } = createHistory()
+      mockApiGet.mockResolvedValue({
+        executions: [{ id: 'e1', content: 'Hello', createdAt: '2026-01-01', sessionId: 'sess-1', isUnread: false }],
+        hasMore: false,
+      })
+
+      await history.loadExecutions()
+      await history.openDetail(history.executions.value[0])
+
+      expect(mockRecordTaskJumpOrigin).toHaveBeenCalledTimes(1)
+      expect(mockSwitchSession).toHaveBeenCalledWith('sess-1', undefined, { includeArchived: true })
+    })
+
+    it('does not record an origin on a wide screen, where the task panel stays visible', async () => {
+      // Wide screen: the task detail stays in the left column and its own back
+      // handler unwinds a level. Recording an origin there would make
+      // returnToOrigin() a no-op that eats a press.
+      wideScreen()
+      mockRecordTaskJumpOrigin.mockClear()
+      const { history } = createHistory()
+      mockApiGet.mockResolvedValue({
+        executions: [{ id: 'e1', content: 'Hello', createdAt: '2026-01-01', sessionId: 'sess-1', isUnread: false }],
+        hasMore: false,
+      })
+
+      await history.loadExecutions()
+      await history.openDetail(history.executions.value[0])
+
+      expect(mockRecordTaskJumpOrigin).not.toHaveBeenCalled()
+    })
+  })
+
+describe('openDetail — ISS-015: locallyReadIds', () => {
     it('marks execution as locally read', async () => {
       const { history } = createHistory()
       mockApiGet.mockResolvedValue({
@@ -797,6 +855,39 @@ describe('useTaskHistory', () => {
       history.openDetail(history.executions.value[0])
 
       expect(history.isUnreadDisplay(history.executions.value[0])).toBe(false)
+    })
+  })
+
+  describe('openDetail — 跳会话（没有会话的脚本阶段执行行内展开）', () => {
+    it('有 sessionId 的执行：切到那条会话并打开聊天面板', async () => {
+      const { history } = createHistory()
+      mockApiGet.mockResolvedValue({
+        executions: [{ id: 11, sessionId: 'sess-11', content: 'ok', createdAt: '2026-01-01', isUnread: false }],
+        hasMore: false,
+      })
+      await history.loadExecutions()
+
+      await history.openDetail(history.executions.value[0])
+
+      expect(mockSwitchSession).toHaveBeenCalledWith('sess-11', undefined, { includeArchived: true })
+      expect(mockOpenChatPanel).toHaveBeenCalled()
+    })
+
+    it('没有 sessionId 的执行：不跳会话，行内展开脚本结果', async () => {
+      const { history } = createHistory()
+      mockApiGet.mockResolvedValue({
+        executions: [{ id: 12, sessionId: '', content: '', createdAt: '2026-01-01', isUnread: false, status: 'skipped' }],
+        hasMore: false,
+      })
+      await history.loadExecutions()
+
+      await history.openDetail(history.executions.value[0])
+
+      expect(mockSwitchSession).not.toHaveBeenCalled()
+      expect(history.expandedScriptExecId.value).toBe(12)
+      // 再点一次收起
+      await history.openDetail(history.executions.value[0])
+      expect(history.expandedScriptExecId.value).toBeNull()
     })
   })
 

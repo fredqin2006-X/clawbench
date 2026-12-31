@@ -35,17 +35,12 @@
       <!-- Error banner -->
       <div v-if="error" class="stats-error">{{ errorText }}</div>
 
-      <!-- First load / range switch: skeleton instead of a lone spinner. The
-           range chips above stay live (that is what the user just changed), so
-           the placeholder must sit exactly where the numbers will appear —
-           otherwise the panel reads as frozen while the query runs.
-
-           `!rawLoaded` is kept alongside the delayed flag: during the first
-           load there is a window (before the delay elapses) where neither is
-           true, and falling through to the not-a-repo branch would tell the
-           user their project isn't a git repository before we have looked. -->
+      <!-- First load only (no data yet): skeleton instead of a lone spinner.
+           With data already on screen (refresh / range switch) the old numbers
+           stay until the new ones land. `!rawLoaded` also keeps the panel from
+           falling through to the not-a-repo branch before the first answer. -->
       <StatsSkeleton
-        v-else-if="showSkeleton || !rawLoaded"
+        v-else-if="skeletonVisible"
         :cards="4"
         :table-rows="5"
         :chart="true"
@@ -218,13 +213,13 @@
 </template>
 
 <script setup lang="ts">
+import '@/assets/stats-panel.css'
 import DateTimeField from '@/components/common/DateTimeField.vue'
 import { ref, computed, watch, onMounted, onBeforeUnmount, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Clock, Gauge, Table, ChartLine, GitBranch, Code2, Plus, Minus, Scale, GitCommitHorizontal, Zap, Sigma, Coins, CircleDollarSign } from 'lucide-vue-next'
 import StatsSkeleton from '@/components/stats/StatsSkeleton.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
-import { useDelayedFlag } from '@/composables/useDelayedFlag'
 import UsageChart from '@/components/stats/UsageChart.vue'
 import { useGitCodeStats } from '@/composables/useGitCodeStats'
 import type { UsageRangeKey } from '@/composables/useUsageStats'
@@ -291,13 +286,11 @@ function clearAuthors() {
   selectedAuthors.value = []
 }
 
-// Skeleton gate: see useDelayedFlag. `loading` covers both the very first load
-// and a range switch (raw is deliberately not cleared on switch, so the panel
-// would otherwise keep the previous range's numbers under the new chips).
-const showSkeleton = useDelayedFlag(loading)
-
+// 只有首次加载（还没有任何数据）才显示骨架屏；已有数据时刷新保留旧内容，
+// 等新数据到了直接替换。
 const isGit = computed(() => raw.value?.isGit === true)
 const rawLoaded = computed(() => raw.value !== null)
+const skeletonVisible = computed(() => loading.value && !rawLoaded.value)
 const totalsPresent = computed(() => {
   const t0 = raw.value?.totals
   return !!t0 && (t0.added > 0 || t0.deleted > 0 || t0.commitCnt > 0 || t0.net !== 0)
@@ -501,30 +494,7 @@ onMounted(() => {
   min-height: 0;
 }
 
-/* ── Shared card/chip/table vocabulary — mirror of UsageStatsPanel's scoped
-   rules so both panels render identically. ── */
-.stats-card-panel {
-  background: var(--bg-secondary, #f8f9fa);
-  border: 1px solid var(--border-color, #e5e5e5);
-  border-radius: var(--radius-md);
-  padding: var(--space-5);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-}
-.stats-card-title {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  font-size: var(--font-size-md);
-  font-weight: var(--font-weight-semibold);
-  color: var(--text-primary);
-  margin: 0;
-}
-.stats-card-title-icon {
-  color: var(--text-secondary);
-  flex-shrink: 0;
-}
+/* Shared card/totals/table primitives live in assets/stats-panel.css (global). */
 .stats-count-chip {
   margin-left: auto;
   font-weight: var(--font-weight-medium);
@@ -577,42 +547,6 @@ onMounted(() => {
   gap: var(--space-4);
   min-width: 0;
 }
-.stats-total {
-  background: var(--bg-elevated, var(--bg-primary));
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-  padding: var(--space-4) var(--space-5);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  min-width: 0;
-}
-.stats-total-label {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  font-size: var(--font-size-xs);
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-}
-.stats-total-label-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.stats-total-icon {
-  flex-shrink: 0;
-  color: var(--text-muted);
-}
-.stats-total-value {
-  font-size: var(--font-size-2xl);
-  font-weight: var(--font-weight-semibold);
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-  word-break: break-all;
-}
 .git-val-pos {
   color: var(--color-green, #16a34a) !important;
 }
@@ -629,60 +563,6 @@ onMounted(() => {
 }
 .git-eff-hint-muted {
   color: var(--text-muted);
-}
-
-/* ── Error / loading / empty ── */
-.stats-error {
-  padding: calc(9 * var(--dp)) var(--space-6);
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--color-red, #ef4444) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--color-red, #ef4444) 30%, transparent);
-  color: var(--color-red, #ef4444);
-  font-size: var(--font-size-md);
-}
-/* ── Detail table ── */
-.stats-table-wrap {
-  overflow-x: auto;
-  margin: 0 calc(-10 * var(--dp));
-  padding: 0 var(--space-5);
-}
-.stats-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--font-size-sm);
-}
-.stats-table th,
-.stats-table td {
-  padding: calc(7 * var(--dp)) var(--space-4);
-  border-bottom: 1px solid var(--border-color);
-  text-align: right;
-  white-space: nowrap;
-}
-.stats-table .stats-th-dim,
-.stats-table .stats-td-dim {
-  text-align: left;
-}
-.stats-table th {
-  color: var(--text-secondary);
-  font-weight: var(--font-weight-medium);
-  background: var(--bg-secondary, var(--bg-primary));
-  cursor: pointer;
-  user-select: none;
-}
-.stats-table tbody tr:last-child td {
-  border-bottom: none;
-}
-.stats-th-inner {
-  display: inline-flex;
-  align-items: center;
-  gap: calc(3 * var(--dp));
-}
-.stats-sort-arrow {
-  font-size: var(--font-size-xs);
-}
-.stats-td-num {
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
 }
 
 /* ── Chart ── */

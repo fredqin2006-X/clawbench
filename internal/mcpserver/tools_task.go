@@ -62,7 +62,8 @@ func init() {
 type taskSummary struct {
 	ID            int64  `json:"id" jsonschema:"任务 id"`
 	Name          string `json:"name" jsonschema:"任务名"`
-	TriggerMode   string `json:"trigger_mode" jsonschema:"触发方式：cron / event / email"`
+	TriggerMode   string `json:"trigger_mode" jsonschema:"触发方式：cron / event / email / webhook"`
+	WebhookToken  string `json:"webhook_token,omitempty" jsonschema:"Webhook 令牌（仅 webhook 任务）；地址是 /api/webhook/tasks/{token}"`
 	Cron          string `json:"cron,omitempty" jsonschema:"5 段式 cron 表达式（仅 cron 任务）"`
 	EventTypes    string `json:"event_types,omitempty" jsonschema:"订阅的仓库事件（仅 event 任务）"`
 	AgentID       string `json:"agent_id,omitempty" jsonschema:"执行任务的专家 id"`
@@ -84,6 +85,7 @@ type rawTask struct {
 	Name          string `json:"name"`
 	CronExpr      string `json:"cronExpr"`
 	TriggerMode   string `json:"triggerMode"`
+	WebhookToken  string `json:"webhookToken"`
 	EventTypes    string `json:"eventTypes"`
 	AgentID       string `json:"agentId"`
 	Prompt        string `json:"prompt"`
@@ -106,6 +108,7 @@ func toTaskSummary(t rawTask) taskSummary {
 		ID:            t.ID,
 		Name:          t.Name,
 		TriggerMode:   mode,
+		WebhookToken:  t.WebhookToken,
 		Cron:          t.CronExpr,
 		EventTypes:    t.EventTypes,
 		AgentID:       t.AgentID,
@@ -144,7 +147,7 @@ type rawExecution struct {
 type executionSummary struct {
 	ID           int64  `json:"id" jsonschema:"执行记录 id"`
 	Status       string `json:"status" jsonschema:"运行状态：running / success / failed / cancelled / skipped"`
-	TriggerType  string `json:"trigger_type" jsonschema:"触发来源：auto / manual"`
+	TriggerType  string `json:"trigger_type" jsonschema:"触发来源：auto / manual / webhook"`
 	CreatedAt    string `json:"created_at" jsonschema:"开始时间"`
 	SessionID    string `json:"session_id,omitempty" jsonschema:"这次执行对应的会话 id"`
 	EventSummary string `json:"event_summary,omitempty" jsonschema:"触发它的仓库事件"`
@@ -205,7 +208,7 @@ func toolsTask(srv *mcp.Server, gw *Gateway) {
 func registerListTasks(srv *mcp.Server, gw *Gateway) {
 	addTool(srv, &mcp.Tool{
 		Name:        "list_tasks",
-		Description: "列出当前项目的定时任务（cron / event / email），返回精简字段。",
+		Description: "列出当前项目的定时任务（cron / event / email / webhook），返回精简字段。",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ listTasksArgs) (*mcp.CallToolResult, any, error) {
 		var resp struct {
 			Tasks     []rawTask `json:"tasks"`
@@ -249,7 +252,7 @@ type createTaskArgs struct {
 	Name              string `json:"name" jsonschema:"任务名（必填）"`
 	AgentID           string `json:"agent_id" jsonschema:"执行任务的专家 id（必填，从 list_agents 取）"`
 	Prompt            string `json:"prompt" jsonschema:"每次执行传给 AI 的提示词（必填）"`
-	TriggerMode       string `json:"trigger_mode,omitempty" jsonschema:"触发方式：cron（默认）/ event / email"`
+	TriggerMode       string `json:"trigger_mode,omitempty" jsonschema:"触发方式：cron（默认）/ event / email / webhook"`
 	CronExpr          string `json:"cron_expr,omitempty" jsonschema:"5 段式 cron 表达式，服务器本地时区；cron 任务必填，非法时返回 400"`
 	EventTypes        string `json:"event_types,omitempty" jsonschema:"逗号分隔的仓库事件，event 任务必填：issue.opened/closed/reopened/commented、pr.opened/closed/merged/reopened/commented、pipeline_done"`
 	MailAccountID     int64  `json:"mail_account_id,omitempty" jsonschema:"监听的邮箱账号 id，只在邮件任务（触发方式为 email）时必填"`
@@ -277,10 +280,11 @@ func registerCreateTask(srv *mcp.Server, gw *Gateway) {
 	example := cardkit.FormatExample(builtinTaskCardSpec())
 	addTool(srv, &mcp.Tool{
 		Name: "create_task",
-		Description: "新建一个定时任务（cron / event / email）。\n" +
+		Description: "新建一个定时任务（cron / event / email / webhook）。\n" +
 			"- event：创建前必须先调用 get_forge_binding；未绑定仓库的事件任务永远不会触发，此时让用户先绑定而不是创建一个不跑的任务。事件任务忽略 repeat_mode / max_runs。\n" +
 			"- cron：不要建 `* * * * *` 这类极高频任务，除非用户确认。\n" +
 			"- email：只对配置之后新到的邮件生效。\n" +
+			"- webhook：创建后服务端会生成一个 Webhook 地址（响应里的 webhookToken），外部往它 POST 就触发。\n" +
 			"创建成功后必须在回复中原样输出一个 `" + cardkit.FenceLanguage + "` 围栏代码块（把示例里的 id 换成实际的任务 id），前端靠它渲染任务卡片，形状如下：\n" + example,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args createTaskArgs) (*mcp.CallToolResult, any, error) {
 		body := map[string]any{
@@ -338,7 +342,7 @@ type updateTaskArgs struct {
 	AgentID       *string `json:"agent_id,omitempty" jsonschema:"新的执行专家 id；空串视为不修改"`
 	Prompt        *string `json:"prompt,omitempty" jsonschema:"新的提示词；空串视为不修改"`
 	CronExpr      *string `json:"cron_expr,omitempty" jsonschema:"新的 5 段式 cron 表达式；空串视为不修改"`
-	TriggerMode   *string `json:"trigger_mode,omitempty" jsonschema:"新的触发方式：cron / event / email；空串视为不修改"`
+	TriggerMode   *string `json:"trigger_mode,omitempty" jsonschema:"新的触发方式：cron / event / email / webhook；空串视为不修改"`
 	EventTypes    *string `json:"event_types,omitempty" jsonschema:"新的逗号分隔仓库事件；空串视为不修改（不能借此取消全部订阅）"`
 	RepeatMode    *string `json:"repeat_mode,omitempty" jsonschema:"新的重复模式：once / limited / unlimited；空串视为不修改"`
 	MaxRuns       *int    `json:"max_runs,omitempty" jsonschema:"新的最大执行次数；不传视为不修改"`

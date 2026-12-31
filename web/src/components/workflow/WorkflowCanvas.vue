@@ -24,7 +24,7 @@ import '@vue-flow/core/dist/style.css'
 import '@vue-flow/core/dist/theme-default.css'
 import '@vue-flow/controls/dist/style.css'
 import '@vue-flow/minimap/dist/style.css'
-import { ArrowLeft, History, ListChecks, Map as MapIcon, Pencil, Play, Plus, RefreshCw, Save, ShieldCheck, ShieldOff, SlidersHorizontal, X } from 'lucide-vue-next'
+import { ArrowLeft, History, ListChecks, Map as MapIcon, Pencil, Play, Plus, RefreshCw, Save, ShieldCheck, ShieldOff, SlidersHorizontal, Wand2, X } from 'lucide-vue-next'
 import PanelSkeleton from '@/components/common/PanelSkeleton.vue'
 import ScopeBadge from '@/components/common/ScopeBadge.vue'
 import ActionBar from '@/components/common/ActionBar.vue'
@@ -46,6 +46,7 @@ import NodeInspector from './NodeInspector.vue'
 import WorkflowAvatarStack from './WorkflowAvatarStack.vue'
 import EdgeInspector from './EdgeInspector.vue'
 import IssuePanel from './IssuePanel.vue'
+import { registerBackHandler } from '@/composables/useBackHandler'
 import WorkflowSnapshotPanel from './WorkflowSnapshotPanel.vue'
 import {
   checkWorkflow,
@@ -73,6 +74,7 @@ import {
   type FlowNodeData,
 } from './graphAdapter'
 import { createEditHistory } from './editHistory'
+import { autoLayoutVertical } from './autoLayout'
 import { useWorkflowRunUpdates } from './runUpdates'
 
 const props = defineProps<{
@@ -661,6 +663,7 @@ function isEditableKeyTarget(target: EventTarget | null): boolean {
 onMounted(() => window.addEventListener('keydown', onKeydown))
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
+  unregisterIssuesBack()
   offRunUpdates()
   clearTimeout(snapshotRefreshTimer)
   clearTimeout(fitTimer)
@@ -754,6 +757,23 @@ function positionIssuePanel() {
   issuePanelTop.value = r.bottom + 4
   issuePanelLeft.value = Math.max(8, Math.min(r.right - 280, window.innerWidth - 288))
 }
+
+/**
+ * The "check" list floats over the canvas with its own backdrop, so a back
+ * press must dismiss it before anything else — the canvas's own back (the
+ * leave-confirmation in requestBack) would otherwise fire while the list is
+ * still on screen. In the `inFlow` tier: below any drawer, above the page.
+ *
+ * Unregistered on unmount: the canvas is remounted per workflow / per snapshot
+ * (`:key` in WorkflowTab), and a leaked `inFlow` handler would outrank the
+ * page-level one and swallow a press on a ref nobody is rendering any more.
+ */
+const unregisterIssuesBack = registerBackHandler({
+  id: 'workflow-issues',
+  canGoBack: () => panelActive.value && issuesOpen.value,
+  goBack: () => { issuesOpen.value = false },
+  tier: 'inFlow',
+})
 
 async function toggleIssues() {
   if (issuesOpen.value) {
@@ -879,6 +899,22 @@ async function refreshCanvas() {
   await load()
 }
 
+/**
+ * 「自动重排」：按竖向排版（autoLayout.ts）把当前图的节点重新摆一遍。
+ * 只动坐标，不改结构；算未保存修改（保存后才落库），可以撤销。
+ */
+function relayoutVertical() {
+  if (locked.value) return
+  const g = currentGraph.value
+  const pos = autoLayoutVertical(g.nodes, g.edges)
+  for (const n of nodes.value) {
+    const p = pos[n.id]
+    if (p) n.position = { x: p.x, y: p.y }
+  }
+  markDirty()
+  void nextTick(() => fitView({ padding: 0.2 }))
+}
+
 // ── Leave guard ──
 // Three-way save / discard / cancel goes through the shared confirm dialog's
 // `extraText` slot (the second destructive action behind a two-step click) —
@@ -978,6 +1014,18 @@ defineExpose({ requestBack, confirmLeave })
             v-if="!snapshotMode"
             type="button"
             class="header-btn"
+            data-action="workflow-relayout"
+            :disabled="locked"
+            :title="t('workflow.canvas.relayout')"
+            :aria-label="t('workflow.canvas.relayout')"
+            @click="relayoutVertical"
+          >
+            <Wand2 :size="14" />
+          </button>
+          <button
+            v-if="!snapshotMode"
+            type="button"
+            class="header-btn"
             :class="{ active: showSnapshots }"
             data-action="workflow-snapshots"
             :aria-pressed="showSnapshots"
@@ -995,7 +1043,8 @@ defineExpose({ requestBack, confirmLeave })
             data-role="workflow-auto-approve"
             :disabled="locked"
             :aria-pressed="autoApprove"
-            :title="t('workflow.canvas.autoApproveHint')"
+            :title="t('workflow.canvas.autoApprove')"
+            :data-tip="t('workflow.canvas.autoApproveHint')"
             :aria-label="t('workflow.canvas.autoApprove')"
             @click="toggleAutoApprove"
           >
@@ -1043,7 +1092,7 @@ defineExpose({ requestBack, confirmLeave })
       </div>
     </div>
 
-    <PanelSkeleton v-if="loading" class="wf-canvas-loading" variant="text" :rows="10" :label="t('common.loading')" />
+    <PanelSkeleton v-if="loading && nodes.length === 0 && edges.length === 0" class="wf-canvas-loading" variant="text" :rows="10" :label="t('common.loading')" />
     <div v-else-if="loadError" class="wf-canvas-error">
       <span>{{ t('workflow.canvas.loadFailed') }}</span>
       <button class="wf-btn" @click="load">{{ t('common.retry') }}</button>
@@ -1239,7 +1288,7 @@ defineExpose({ requestBack, confirmLeave })
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--text-primary);
+  color: var(--text-secondary);
   font-size: var(--font-size-sm);
   font-weight: var(--font-weight-medium);
   padding: calc(3 * var(--dp)) var(--space-2);
@@ -1262,6 +1311,11 @@ defineExpose({ requestBack, confirmLeave })
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.wf-name-btn > svg {
+  flex: none;
+  color: var(--text-secondary);
 }
 
 /* 快照页头部：流程名只读文本 + 「快照 · 时间」小徽标（与只读横幅同一组位置）。 */

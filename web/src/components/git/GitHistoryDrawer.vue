@@ -1,5 +1,12 @@
 <template>
-  <BottomSheet ref="bottomSheetRef" :open="open" size="wide" @close="handleClose">
+  <BottomSheet
+    ref="bottomSheetRef"
+    :open="open"
+    size="wide"
+    :back-event="currentView !== 'commits' ? 'back' : undefined"
+    @close="handleClose"
+    @back="onDrawerBack"
+  >
     <template #header>
       <GitBranch :size="16" class="bs-header-icon" />
       <span class="bs-header-title">{{ mode === 'file' ? t('git.history.fileHistory') : t('git.history.projectHistory') }}</span>
@@ -163,6 +170,7 @@
 </template>
 
 <script setup>
+import '@/assets/git-history.css'
 import { GitBranch, FolderSearch, ChevronLeft } from 'lucide-vue-next'
 import GitFileTree from './GitFileTree.vue'
 import GitFileBrowseTree from './GitFileBrowseTree.vue'
@@ -178,7 +186,6 @@ import GitBreadcrumb from './GitBreadcrumb.vue'
 import RefreshButton from '@/components/common/RefreshButton.vue'
 import { store } from '@/stores/app.ts'
 import { consumePendingCommitNav } from '@/composables/useCommitNavigation.ts'
-import { useFeatureBackHandler, PRIORITY_OVERLAY } from '@/composables/useEdgeSwipeBack'
 import { useGitHistoryView } from '@/composables/useGitHistoryView'
 import { revealInFileManager } from '@/composables/useFilePathAnnotation.ts'
 import { gitFetch } from '@/utils/gitApi'
@@ -299,28 +306,28 @@ function handleClose() {
   emit('close')
 }
 
-// Register back handler for drill-down navigation inside the drawer.
-// Priority: PRIORITY_OVERLAY + 1 so it wins over BottomSheet's own close handler,
-// allowing us to pop one view level before the sheet closes on the final back.
-useFeatureBackHandler(
-    'git-history-drawer',
-    () => props.open && currentView.value !== 'commits',
-    () => {
-        // Browse is a transient picker, not a drill-down level: leaving it must
-        // only flip the view back (same as closeBrowse), not run drillBack(),
-        // which clears the diff/selection state and fires the commit-nav hook.
-        if (currentView.value === 'browse') {
-            closeBrowse()
-            return
-        }
-        if (currentView.value === 'diff' && props.mode === 'project') {
-            drillBack('files')
-        } else {
-            drillBack('commits')
-        }
-    },
-    PRIORITY_OVERLAY + 1,
-)
+/**
+ * Back inside the drawer: pop one view level, or let the sheet close itself
+ * when there is nothing left to pop.
+ *
+ * Handled through BottomSheet's `back-event` (see the template): the drawer
+ * shell owns the back press while it is open, so a drill-down drawer does not
+ * need a handler of its own — nor a numeric priority to outrank the shell's.
+ */
+function onDrawerBack() {
+    // Browse is a transient picker, not a drill-down level: leaving it must
+    // only flip the view back (same as closeBrowse), not run drillBack(),
+    // which clears the diff/selection state and fires the commit-nav hook.
+    if (currentView.value === 'browse') {
+        closeBrowse()
+        return
+    }
+    if (currentView.value === 'diff' && props.mode === 'project') {
+        drillBack('files')
+        return
+    }
+    drillBack('commits')
+}
 
 watch(() => props.open, async (val) => {
   if (!val) {
@@ -369,30 +376,15 @@ watch(() => props.open, async (val) => {
 </script>
 
 <style scoped>
-.git-history-loading {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
+/* Loading/error/empty blocks, the drill-down row shape, the file badge and its
+   colours, the file-group labels are the shared history primitives — see
+   assets/git-history.css. */
 
-/* A skeleton must fill the body and align with the real rows; centring it
-   would shrink it to its content and float a narrow column in the middle. */
+/* 14dp is `.drilldown-item`'s inset — the rows this placeholder previews.
+   Kept per surface because the skeleton calibration guard reads it from this
+   file (panelSkeletonInsetCalibration.test.ts). */
 .git-history-loading--skeleton {
-  align-items: stretch;
-  justify-content: flex-start;
-  min-width: 0;
-  /* 14dp is `.drilldown-item`'s inset — the rows this placeholder previews. */
   --panel-skeleton-inset: calc(14 * var(--dp));
-}
-
-.git-history-error {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-muted, #999);
-  font-size: var(--font-size-lg);
 }
 
 /* ─── Drill-down shared ──────────────────────────────────────────────────
@@ -403,101 +395,10 @@ watch(() => props.open, async (val) => {
    The header there is transparent, so this sheet's own panel material shows
    through it instead of a second, contrasting bar under the sheet header. */
 
-.drilldown-list {
-  padding: var(--space-3) 0;
-}
-
+/* Row geometry only — the shared row shape lives in assets/git-history.css. */
 .drilldown-item {
-  display: flex;
-  align-items: center;
   gap: var(--space-4);
   padding: calc(11 * var(--dp)) calc(14 * var(--dp));
-  cursor: pointer;
-  transition: background var(--duration-base);
-  border-bottom: 1px solid var(--border-color, #dee2e6);
-}
-
-@media (hover: hover) {
-  .drilldown-item:hover {
-    background: var(--bg-secondary, #f8f9fa);
-  }
-}
-
-.drilldown-item:active {
-  background: var(--bg-tertiary, #e9ecef);
-}
-
-.git-history-empty {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-muted, #999);
-  font-size: var(--font-size-lg);
-}
-
-/* ─── File list (project mode) ────────────────────────────────────────── */
-
-.git-file-icon {
-  flex-shrink: 0;
-  color: var(--text-muted, #999);
-  display: flex;
-  align-items: center;
-}
-
-.git-file-type-badge {
-  font-size: var(--font-size-2xs);
-  font-weight: var(--font-weight-bold);
-  padding: var(--space-1) calc(5 * var(--dp));
-  border-radius: var(--radius-xs);
-  flex-shrink: 0;
-  letter-spacing: 0.02em;
-}
-
-.badge-A { background: color-mix(in srgb, var(--color-green, #16a34a) 15%, transparent); color: var(--color-green, #16a34a); }
-.badge-M { background: color-mix(in srgb, var(--color-yellow, #a16207) 15%, transparent); color: var(--color-yellow, #a16207); }
-.badge-D { background: color-mix(in srgb, var(--color-red, #dc2626) 15%, transparent); color: var(--color-red, #dc2626); }
-.badge-R { background: color-mix(in srgb, var(--color-purple, #7c3aed) 15%, transparent); color: var(--color-purple, #7c3aed); }
-.badge-U { background: var(--bg-tertiary, #f0f0f0); color: var(--text-muted, #999); }
-.badge-staged { border: 1px solid var(--accent-color, #4a90d9); }
-
-.git-file-info {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.git-file-name {
-  color: var(--text-primary, #212529);
-  font-size: var(--font-size-md);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.git-file-dir {
-  color: var(--text-muted, #999);
-  font-size: var(--font-size-xs);
-  opacity: var(--opacity-hover);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.file-group-label {
-  font-size: var(--font-size-xs);
-  font-weight: var(--font-weight-semibold);
-  color: var(--text-muted, #999);
-  padding: var(--space-4) calc(14 * var(--dp)) var(--space-2);
-  letter-spacing: 0.03em;
-}
-
-.merge-group + .merge-group {
-  border-top: 1px solid var(--border-color, #dee2e6);
-  margin-top: var(--space-2);
-  padding-top: var(--space-2);
 }
 
 /* ─── File-browse view ─────────────────────────────────────────────────── */

@@ -10,9 +10,9 @@
     @update:show="close">
     <div ref="panel" class="picker-panel" role="dialog" :aria-label="label" @keydown.tab="tab" @keydown.esc.stop.prevent="close"
       @keydown.delete.stop @keydown.backspace.stop>
-      <div v-if="type === 'datetime-local'" class="picker-actions">
-        <button type="button" :aria-pressed="!clock" @click="clock = false">{{ day }}</button>
-        <button type="button" :aria-pressed="clock" @click="clock = true">{{ time }}</button>
+      <div v-if="type === 'datetime-local'" class="picker-actions picker-tabs">
+        <button type="button" :aria-pressed="!clock" @click="clock = false">{{ t('picker.date') }}</button>
+        <button type="button" :aria-pressed="clock" @click="clock = true">{{ t('picker.time') }}</button>
       </div>
       <TimeDrums v-if="clock" :minutes-only="minutesOnly" v-model="time" :seconds="seconds" />
       <CalendarGrid v-else v-model="day" :min="min?.slice(0,10)" :max="max?.slice(0,10)" />
@@ -93,7 +93,12 @@ function toggle() {
   document.addEventListener('pointerdown', outside, true)
 }
 function outside(e: PointerEvent) {
-  if (!panel.value?.contains(e.target as Node) && e.target !== field.value) close()
+  if (panel.value?.contains(e.target as Node) || e.target === field.value) return
+  // 点别处 = 「确定」，不是「取消」：用户选了日子再去点「保存」或下一个字段，
+  // 不能把刚选的值悄悄丢掉（待办里就出现过「选了截止日期、保存后还是旧的」）。
+  // 空草稿没得可交（valid=false），直接关掉；要放弃就用弹层里的「取消」。
+  if (valid.value) commit(value.value)
+  else close()
 }
 function close() {
   if (!open.value) return
@@ -113,7 +118,7 @@ function commit(next: string) {
 // Tab that would leave the panel wraps to the first/last item instead of
 // escaping to the page behind it.
 function tab(e: KeyboardEvent) {
-  const items = Array.from(panel.value!.querySelectorAll<HTMLElement>('button:not(:disabled), [role="listbox"], [tabindex="0"]'))
+  const items = Array.from(panel.value!.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), [role="listbox"], [tabindex="0"]'))
     .filter(el => el.tabIndex >= 0)
   if (!items.length) return
   const first = items[0]
@@ -138,7 +143,11 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', outside, true)
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
   padding: var(--space-2);
-  font: inherit;
+  /* 不给字号就会继承页面的基础字号（15dp），比周围所有表单控件都大一圈。
+     默认按全站默认控件字号 md（13dp），个别要更小/更大的调用方自己覆盖。 */
+  font-size: var(--font-size-md);
+  font-family: inherit;
+  line-height: var(--input-line-height);
   box-sizing: border-box;
   color-scheme: inherit;
 }
@@ -163,13 +172,29 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', outside, true)
   justify-content: space-between;
   gap: var(--space-1);
 }
+.picker-tabs {
+  gap: calc(2 * var(--unit));
+  margin-bottom: calc(8 * var(--unit));
+  padding: calc(2 * var(--unit));
+  border-radius: calc(9 * var(--unit));
+  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+}
+.picker-tabs button {
+  flex: 1;
+  padding: calc(5 * var(--unit)) calc(8 * var(--unit));
+  border-radius: calc(7 * var(--unit));
+  font-weight: 600;
+}
+.picker-tabs button[aria-pressed="true"] {
+  color: var(--ux-ink);
+}
 .picker-actions-side {
   display: flex;
   gap: var(--space-1);
 }
 .picker-actions button {
   padding: calc(6 * var(--unit));
-  font-size: calc(14 * var(--unit));
+  font-size: var(--font-size-md);
   color: inherit;
   background: none;
   border: 0;

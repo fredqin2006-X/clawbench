@@ -1549,6 +1549,17 @@ func InitDB(runFromServer ...bool) error { //nolint:gocognit,gocyclo // multi-ta
 			}
 		}
 	}
+	// workflow_run_nodes.failure_kind：失败节点的原因分类（业务执行 / 模型协议输出 /
+	// 交接卡解析）。老库没有这一列，补上。
+	{
+		var exists int
+		_ = store.ReadDB().QueryRow("SELECT COUNT(*) FROM pragma_table_info('workflow_run_nodes') WHERE name='failure_kind'").Scan(&exists)
+		if exists == 0 {
+			if _, err := store.WriteExec("ALTER TABLE workflow_run_nodes ADD COLUMN failure_kind TEXT NOT NULL DEFAULT ''"); err != nil {
+				return fmt.Errorf("failed to add workflow_run_nodes.failure_kind column: %w", err)
+			}
+		}
+	}
 	// workflow_runs.unattended：运行级「无人值守」开关。老库没有这一列；老运行
 	// 一律按 0（交互式）处理，定时触发的那些在首次读取时按 trigger 兜底（见
 	// Run.Unattended 的注释）。
@@ -1755,6 +1766,10 @@ func InitDB(runFromServer ...bool) error { //nolint:gocognit,gocyclo // multi-ta
 		{"target_session_id", "ALTER TABLE scheduled_tasks ADD COLUMN target_session_id TEXT NOT NULL DEFAULT ''"},
 		{"target_kind", "ALTER TABLE scheduled_tasks ADD COLUMN target_kind TEXT NOT NULL DEFAULT 'prompt'"},
 		{"workflow_id", "ALTER TABLE scheduled_tasks ADD COLUMN workflow_id TEXT NOT NULL DEFAULT ''"},
+		// Webhook-triggered tasks: the per-task secret carried in the public
+		// webhook URL. Empty for every other trigger mode, and empty for rows
+		// created before this column existed (they were never webhook tasks).
+		{"webhook_token", "ALTER TABLE scheduled_tasks ADD COLUMN webhook_token TEXT NOT NULL DEFAULT ''"},
 	} {
 		var exists int
 		_ = store.ReadDB().QueryRow("SELECT COUNT(*) FROM pragma_table_info('scheduled_tasks') WHERE name=?", col.name).Scan(&exists)
@@ -1763,6 +1778,16 @@ func InitDB(runFromServer ...bool) error { //nolint:gocognit,gocyclo // multi-ta
 				return fmt.Errorf("failed to add scheduled_tasks.%s column: %w", col.name, err)
 			}
 		}
+	}
+
+	// Webhook lookup by token: the public endpoint resolves a task from the
+	// token in the URL alone (there is no project cookie). Created after the
+	// column migration above, because a fresh database gets the column from the
+	// ALTER loop rather than the base DDL.
+	if _, err := store.WriteExec(
+		"CREATE INDEX IF NOT EXISTS idx_tasks_webhook_token ON scheduled_tasks(webhook_token) WHERE webhook_token <> ''",
+	); err != nil {
+		return fmt.Errorf("failed to create idx_tasks_webhook_token: %w", err)
 	}
 
 	// Message source (in-chat scheduled runs) and the execution that posted the
@@ -2502,6 +2527,12 @@ func InitDB(runFromServer ...bool) error { //nolint:gocognit,gocyclo // multi-ta
 	for _, col := range []struct{ name, ddl string }{
 		{"models", "ALTER TABLE providers ADD COLUMN models TEXT NOT NULL DEFAULT '[]'"},
 		{"default_model", "ALTER TABLE providers ADD COLUMN default_model TEXT NOT NULL DEFAULT ''"},
+		// model_windows: the context windows the endpoint reported for its
+		// models when its model list was probed (JSON object id → tokens).
+		{"model_windows", "ALTER TABLE providers ADD COLUMN model_windows TEXT NOT NULL DEFAULT '{}'"},
+		// context_windows: the context windows the USER configured per model
+		// (JSON object id → tokens); outranks the endpoint report and catalog.
+		{"context_windows", "ALTER TABLE providers ADD COLUMN context_windows TEXT NOT NULL DEFAULT '{}'"},
 	} {
 		var has int
 		_ = store.ReadDB().QueryRow("SELECT COUNT(*) FROM pragma_table_info('providers') WHERE name=?", col.name).Scan(&has)

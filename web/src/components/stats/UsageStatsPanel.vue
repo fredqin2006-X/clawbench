@@ -33,12 +33,10 @@
 
       <!-- Totals overview: reflects the time-range totals only — independent of
            the dimension filter below, so it sits above the filter card.
-           While a query is in flight the cards are replaced by their skeleton:
-           keeping the previous range's numbers on screen is what made a range
-           switch look frozen — the controls had already changed, the numbers
-           had not, and nothing said "still loading". -->
+           The skeleton only shows on the first load (no data yet); a refresh
+           or range switch keeps the previous numbers until the new ones land. -->
       <StatsSkeleton
-        v-if="showSkeleton"
+        v-if="skeletonVisible"
         :cards="visibleTotals.length || 4"
         :table-rows="0"
         :chart="false"
@@ -157,12 +155,11 @@
       <!-- Error banner -->
       <div v-if="error" class="stats-error">{{ errorText }}</div>
 
-      <!-- Loading: the range/filter cards above stay interactive (that is what
-           the user just changed), everything below them becomes a skeleton of
-           the table + chart so the panel never shows stale numbers under new
-           controls. -->
+      <!-- First load only: a skeleton of the table + chart. With data already on
+           screen (refresh / range switch) the old numbers stay until the new
+           ones land. -->
       <StatsSkeleton
-        v-if="showSkeleton"
+        v-if="skeletonVisible"
         :cards="0"
         :table-rows="filter.chartType === 'trend' ? 0 : 5"
         :chart="true"
@@ -236,6 +233,7 @@
 </template>
 
 <script setup lang="ts">
+import '@/assets/stats-panel.css'
 import DateTimeField from '@/components/common/DateTimeField.vue'
 import { ref, computed, watch, onMounted, onBeforeUnmount, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -244,7 +242,6 @@ import StatsSkeleton from '@/components/stats/StatsSkeleton.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import type { MenuSelectOption, MenuSelectValue } from '@/components/common/MenuSelect.vue'
 import FilterSelect from '@/components/common/FilterSelect.vue'
-import { useDelayedFlag } from '@/composables/useDelayedFlag'
 import UsageChart from '@/components/stats/UsageChart.vue'
 import {
   useUsageStats,
@@ -279,12 +276,9 @@ const stats = useUsageStats()
 const filter = stats.filter
 const { visibleTotals, tableRows, loading, error } = stats
 
-// Skeleton gate. A range/filter query is a local SQLite aggregate that often
-// answers in tens of milliseconds; swapping the whole panel for grey blocks on
-// every chip click would flash. Waiting one beat means only a genuinely slow
-// load shows the skeleton — which is exactly the case the user was staring at
-// before (controls changed, numbers stale, nothing saying "loading").
-const showSkeleton = useDelayedFlag(loading)
+// 只有首次加载（还没有任何数据）才显示骨架屏；已有数据时刷新保留旧内容，
+// 等新数据到了直接替换。
+const skeletonVisible = computed(() => loading.value && !stats.raw.value)
 
 const rangePresets: { key: UsageRangeKey; labelKey: string }[] = [
   { key: '24h', labelKey: 'stats.range24h' },
@@ -703,29 +697,7 @@ onMounted(() => {
   gap: var(--space-5);
 }
 
-/* ── Outlined grouping card (aligns with overview-card) ── */
-.stats-card-panel {
-  background: var(--bg-secondary, #f8f9fa);
-  border: 1px solid var(--border-color, #e5e5e5);
-  border-radius: var(--radius-md);
-  padding: var(--space-5);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-}
-.stats-card-title {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  font-size: var(--font-size-md);
-  font-weight: var(--font-weight-semibold);
-  color: var(--text-primary);
-  margin: 0;
-}
-.stats-card-title-icon {
-  color: var(--text-secondary);
-  flex-shrink: 0;
-}
+/* Shared card/totals/table primitives live in assets/stats-panel.css (global). */
 .stats-count-chip {
   margin-left: auto;
   font-weight: var(--font-weight-medium);
@@ -853,103 +825,16 @@ onMounted(() => {
   min-width: 0;
   align-content: start;
 }
-.stats-total {
-  background: var(--bg-elevated, var(--bg-primary));
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-  padding: var(--space-4) var(--space-5);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  min-width: 0;
-}
-.stats-total-label {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  font-size: var(--font-size-xs);
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-}
-.stats-total-label-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.stats-total-icon {
-  flex-shrink: 0;
-  color: var(--text-muted);
-}
-.stats-total-value {
-  font-size: var(--font-size-2xl);
-  font-weight: var(--font-weight-semibold);
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
-  word-break: break-all;
-}
 
-/* ── Error / loading / empty ── */
-.stats-error {
-  padding: calc(9 * var(--dp)) var(--space-6);
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--color-red, #ef4444) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--color-red, #ef4444) 30%, transparent);
-  color: var(--color-red, #ef4444);
-  font-size: var(--font-size-md);
-}
-/* ── Detail table ── */
-.stats-table-wrap {
-  overflow-x: auto;
-  margin: 0 calc(-10 * var(--dp));
-  padding: 0 var(--space-5);
-}
-.stats-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--font-size-sm);
-}
-.stats-table th,
-.stats-table td {
-  padding: calc(7 * var(--dp)) var(--space-4);
-  border-bottom: 1px solid var(--border-color);
-  text-align: right;
-  white-space: nowrap;
-}
-.stats-table .stats-th-dim,
-.stats-table .stats-td-dim {
-  text-align: left;
-}
-.stats-table th {
-  color: var(--text-secondary);
-  font-weight: var(--font-weight-medium);
-  background: var(--bg-secondary, var(--bg-primary));
-  cursor: pointer;
-  user-select: none;
-}
-.stats-table tbody tr:last-child td {
-  border-bottom: none;
-}
+/* Usage-only table extras: row hover tint and the sorted header highlight.
+   The table shape itself lives in assets/stats-panel.css. */
 @media (hover: hover) {
   .stats-table tbody tr:hover td {
     background: color-mix(in srgb, var(--bg-tertiary) 55%, transparent);
   }
 }
-.stats-th-inner {
-  display: inline-flex;
-  align-items: center;
-  gap: calc(3 * var(--dp));
-}
-.stats-sort-arrow {
-  font-size: var(--font-size-xs);
-}
 .stats-th-num.sorted {
   color: var(--accent-color, #4f8cff);
-}
-.stats-td-num {
-  color: var(--text-primary);
-  font-variant-numeric: tabular-nums;
 }
 
 /* ── Charts ── */

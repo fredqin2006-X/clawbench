@@ -185,7 +185,7 @@ import AgentMCPDrawer from './AgentMCPDrawer.vue'
 import AgentKBDrawer from './AgentKBDrawer.vue'
 import AgentToolPolicyDrawer from './AgentToolPolicyDrawer.vue'
 import '@/assets/modal-footer-btn.css'
-import '@/assets/item-edit-form.css'
+import '@/assets/form-controls.css'
 
 const props = defineProps<{
   /** 智能体运行框架 preselected from the "创建专家" row button. */
@@ -350,6 +350,16 @@ function openAdvanced(key: 'prompt' | 'skills' | 'mcp' | 'kb' | 'tools') {
 async function goBack() {
   if (step.value > 0) step.value--
 }
+
+/**
+ * Back from the drawer shell (edge swipe / Android back).
+ *
+ * A step back while there is one, otherwise let the caller close the wizard.
+ * Without this the shell's own close fired on every press, which also deleted
+ * the agent row created on entering the last step (see onBeforeUnmount) — the
+ * user only meant to go back one step.
+ */
+defineExpose({ backStep: goBack, currentStep: () => step.value })
 
 /** Step 1 → 2 just advances; 2 → 3 creates the row so the drawers can edit it. */
 async function next() {

@@ -45,6 +45,7 @@ vi.mock('../ChatMessageItem.vue', () => ({
           {
             class: 'chat-message',
             'data-msg-key': props.msg?.id ? `db-${props.msg.id}` : null,
+            'data-streaming': props.msg?.streaming ? 'true' : null,
           },
           `msg-${props.msg?.id}`,
         )
@@ -81,6 +82,7 @@ vi.mock('@/composables/useCodeBlockHeader.ts', () => ({
   handleCodeBlockClick: vi.fn(),
   handleTableBlockClick: vi.fn(),
   closeAllTableBlockMenus: vi.fn(),
+  closeAllBlockCopyMenus: vi.fn(),
 }))
 vi.mock('@/composables/useLocalhostAnnotation.ts', () => ({
   useLocalhostUrlClickHandler: () => ({ handleLocalhostUrlClick: vi.fn() }),
@@ -167,6 +169,10 @@ function fakeGeometry(el: HTMLElement, init: Geometry) {
     configurable: true,
     get: () => state.scrollTop,
     set: (v: number) => { state.scrollTop = v },
+  })
+  Object.defineProperty(el, 'scrollTo', {
+    configurable: true,
+    value: (opts: { top: number }) => { state.scrollTop = opts.top },
   })
   Object.defineProperty(el, 'getBoundingClientRect', {
     configurable: true,
@@ -318,7 +324,7 @@ describe('ChatMessageList — saving the position of the session being left', ()
 })
 
 describe('ChatMessageList — restoring a still session position', () => {
-  it('restores the saved offset and keeps the follow latch (no yank to bottom)', async () => {
+  it('restores the saved offset and holds it (no yank to bottom)', async () => {
     saveChatScrollPosition('s2', { scrollTop: 300, anchorKey: '', anchorOffset: 0, ratio: 0.2 })
     const wrapper = mountList({ messages: msgs(1) })
     const el = containerOf(wrapper)
@@ -329,9 +335,9 @@ describe('ChatMessageList — restoring a still session position', () => {
     await flushRestore()
 
     expect(geo.scrollTop).toBe(300)
-    // The latch must be SET after restoring into the middle: otherwise the next
-    // streamed token / render flush pins the reader back to the bottom, which is
-    // the exact bug this feature fixes.
+    // The temporary restore hold must be ACTIVE after restoring into the
+    // middle: otherwise the next render flush / async layout settling pins the
+    // reader back to the bottom, which is the exact bug this feature fixes.
     const vm = wrapper.vm as unknown as { shouldStayPinned: () => boolean }
     expect(vm.shouldStayPinned()).toBe(false)
     wrapper.unmount()
@@ -403,29 +409,78 @@ describe('ChatMessageList — restoring a still session position', () => {
     wrapper.unmount()
   })
 
-  it('re-shows the jump-to-bottom FAB when new messages arrive at a restored position', async () => {
-    // The "new messages arrived while you were reading" hint is the existing
-    // down FAB group — no separate banner. It must appear again when the list
-    // grows under a restored (mid-history) viewport.
+  it('a force pin from a restored-position hold clears the hold and follows', async () => {
     saveChatScrollPosition('s2', { scrollTop: 300, anchorKey: '', anchorOffset: 0, ratio: 0.2 })
     const wrapper = mountList({ messages: msgs(1) })
-    fakeGeometry(containerOf(wrapper), { scrollHeight: 2000, clientHeight: 500, scrollTop: 0 })
+    const el = containerOf(wrapper)
+    const geo = fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 0 })
 
     await wrapper.setProps({ currentSessionId: 's2' })
     await wrapper.setProps({ messages: msgs(1, 2) })
     await flushRestore()
-    expect(wrapper.find('.scroll-fab-group').exists()).toBe(true)
+    const vm = wrapper.vm as unknown as {
+      shouldStayPinned: () => boolean
+      scrollToBottom: (force?: boolean) => void
+    }
+    expect(vm.shouldStayPinned()).toBe(false)
 
-    // Dismiss it through the real path (click outside the FAB group), so the
-    // assertion below cannot pass just because the restore left it showing.
-    document.body.click()
+    vm.scrollToBottom(true)
+    await flushRestore()
+
+    expect(vm.shouldStayPinned()).toBe(true)
+    expect(geo.scrollTop).toBeGreaterThan(300)
+    wrapper.unmount()
+  })
+
+  it('the back-to-bottom action clears a restored-position hold', async () => {
+    saveChatScrollPosition('s2', { scrollTop: 300, anchorKey: '', anchorOffset: 0, ratio: 0.2 })
+    const wrapper = mountList({ messages: msgs(1) })
+    const el = containerOf(wrapper)
+    fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 0 })
+
+    await wrapper.setProps({ currentSessionId: 's2' })
+    await wrapper.setProps({ messages: msgs(1, 2) })
+    await flushRestore()
+    const vm = wrapper.vm as unknown as {
+      shouldStayPinned: () => boolean
+      scrollToBottomSmooth: () => void
+    }
+    expect(vm.shouldStayPinned()).toBe(false)
+
+    vm.scrollToBottomSmooth()
     await nextTick()
-    expect(wrapper.find('.scroll-fab-group').exists()).toBe(false)
 
-    await wrapper.setProps({ messages: msgs(1, 2, 3) })
+    expect(vm.shouldStayPinned()).toBe(true)
+    wrapper.unmount()
+  })
 
-    expect(wrapper.find('.scroll-fab-group').exists()).toBe(true)
-    expect(wrapper.find('.scroll-fab-dir [title="Scroll to bottom"]').exists()).toBe(true)
+  it('resumes follow when new output arrives after restoring a mid-history position', async () => {
+    // The restore hold is temporary: it keeps the reader at their saved place
+    // through async layout settling, but a genuinely new output row means the
+    // session is live again — follow must resume instead of staying parked.
+    saveChatScrollPosition('s2', { scrollTop: 300, anchorKey: '', anchorOffset: 0, ratio: 0.2 })
+    const wrapper = mountList({ messages: msgs(1) })
+    const el = containerOf(wrapper)
+    const geo = fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 0 })
+
+    await wrapper.setProps({ currentSessionId: 's2' })
+    await wrapper.setProps({ messages: msgs(1, 2) })
+    await flushRestore()
+    expect(geo.scrollTop).toBe(300)
+    const vm = wrapper.vm as unknown as { shouldStayPinned: () => boolean }
+    expect(vm.shouldStayPinned()).toBe(false)
+
+    // New assistant row appended while streaming.
+    await wrapper.setProps({
+      messages: [
+        ...msgs(1, 2),
+        { id: 3, role: 'assistant', streaming: true, content: 'new output' },
+      ],
+    })
+    await flushRestore()
+
+    expect(vm.shouldStayPinned()).toBe(true)
+    expect(geo.scrollTop).toBeGreaterThan(300)
     wrapper.unmount()
   })
 
@@ -476,6 +531,119 @@ describe('ChatMessageList — restoring a still session position', () => {
   })
 })
 
+describe('ChatMessageList — new output while away lands at the bottom (issue #870)', () => {
+  it('does not restore a stale mid-list position when messages arrived while away', async () => {
+    saveChatScrollPosition('s2', {
+      scrollTop: 300, anchorKey: '', anchorOffset: 0, ratio: 0.2, tailId: '2',
+    })
+    const wrapper = mountList({ messages: msgs(1) })
+    const el = containerOf(wrapper)
+    const geo = fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 0 })
+
+    await wrapper.setProps({ currentSessionId: 's2' })
+    // The session was still when left, but grew while the user was elsewhere.
+    await wrapper.setProps({ messages: msgs(1, 2, 3) })
+    await flushRestore()
+
+    expect(geo.scrollTop).toBe(2000)
+    expect(hasChatScrollPosition('s2')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('still restores when the tail message is unchanged', async () => {
+    saveChatScrollPosition('s2', {
+      scrollTop: 300, anchorKey: '', anchorOffset: 0, ratio: 0.2, tailId: '2',
+    })
+    const wrapper = mountList({ messages: msgs(1) })
+    const el = containerOf(wrapper)
+    const geo = fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 0 })
+
+    await wrapper.setProps({ currentSessionId: 's2' })
+    await wrapper.setProps({ messages: msgs(1, 2) })
+    await flushRestore()
+
+    expect(geo.scrollTop).toBe(300)
+    wrapper.unmount()
+  })
+
+  it('lands at the bottom when the parent reports the session is generating', async () => {
+    // The session-list cache can lag behind the authoritative history response:
+    // switchSession armed a restore before it learned the session is running.
+    // The list must trust the live generating state and show the newest output.
+    saveChatScrollPosition('s2', {
+      scrollTop: 300, anchorKey: '', anchorOffset: 0, ratio: 0.2, tailId: '2',
+    })
+    const wrapper = mountList({ messages: msgs(1) })
+    const el = containerOf(wrapper)
+    const geo = fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 0 })
+
+    await wrapper.setProps({ currentSessionId: 's2', generating: true })
+    await wrapper.setProps({ messages: msgs(1, 2) })
+    await flushRestore()
+
+    expect(geo.scrollTop).toBe(2000)
+    expect(hasChatScrollPosition('s2')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('remembers the tail even when the store clears messages before the id changes', async () => {
+    // The real switch sequence clears the array BEFORE currentSessionId changes,
+    // so the session watcher cannot read the tail from props.messages — it must
+    // use the last known tail captured while the old session was still shown.
+    const wrapper = mountList({ messages: msgs(1, 2) })
+    const el = containerOf(wrapper)
+    const geo = fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 300 })
+
+    // clear + switch in the same flush
+    await wrapper.setProps({ currentSessionId: 's2', messages: [] })
+    expect(getChatScrollPosition('s1')?.tailId).toBe('2')
+
+    // returning later to s1 with a new tail must land at the bottom
+    await wrapper.setProps({ currentSessionId: 's1' })
+    await wrapper.setProps({ messages: msgs(1, 2, 3) })
+    await flushRestore()
+
+    expect(geo.scrollTop).toBe(2000)
+    wrapper.unmount()
+  })
+
+  it('scopes the remembered tail to its own session on a same-flush switch', async () => {
+    // Node view → run view changes both messages and currentSessionId in one
+    // flush; the saved tail for the session being left must come from that
+    // session, never from the incoming one.
+    const wrapper = mountList({ messages: msgs(1, 2) })
+    const el = containerOf(wrapper)
+    fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 300 })
+
+    await wrapper.setProps({ currentSessionId: 's2', messages: msgs(10, 20) })
+    expect(getChatScrollPosition('s1')?.tailId).toBe('2')
+    wrapper.unmount()
+  })
+
+  it('abandons an in-flight restore when a new message arrives while retrying', async () => {
+    saveChatScrollPosition('s2', {
+      scrollTop: 1200, anchorKey: '', anchorOffset: 0, ratio: 0.6, tailId: '2',
+    })
+    const wrapper = mountList({ messages: msgs(1) })
+    const el = containerOf(wrapper)
+    const geo = fakeGeometry(el, { scrollHeight: 700, clientHeight: 500, scrollTop: 0 })
+
+    await wrapper.setProps({ currentSessionId: 's2' })
+    await wrapper.setProps({ messages: msgs(1, 2) })
+    // Content too short for 1200 → restore keeps retrying.
+    await flushRestore(2)
+    expect(geo.scrollTop).toBe(0)
+
+    // A new message lands mid-retry: stop restoring and follow the newest row.
+    await wrapper.setProps({ messages: msgs(1, 2, 3) })
+    await flushRestore()
+
+    expect(geo.scrollTop).toBe(700)
+    expect(hasChatScrollPosition('s2')).toBe(false)
+    wrapper.unmount()
+  })
+})
+
 describe('ChatMessageList — "new messages" hint is not fooled by prepends', () => {
   it('does not re-show the jump-to-bottom FAB when older history is prepended', async () => {
     // load-more prepends older messages to the HEAD, so the array length grows
@@ -503,12 +671,14 @@ describe('ChatMessageList — "new messages" hint is not fooled by prepends', ()
     wrapper.unmount()
   })
 
-  it('still re-shows the FAB when a message is genuinely appended', async () => {
-    // The control case for the test above: the hint must survive for real new
-    // messages, otherwise the fix would just disable the feature.
+  it('still re-shows the FAB for new messages after the user manually scrolls away', async () => {
+    // The control case for the temporary restore hold: once the user takes the
+    // viewport back and scrolls away, a later appended message must not be
+    // auto-followed — the jump-to-bottom hint stays the affordance.
     saveChatScrollPosition('s2', { scrollTop: 300, anchorKey: '', anchorOffset: 0, ratio: 0.2 })
     const wrapper = mountList({ messages: msgs(1) })
-    fakeGeometry(containerOf(wrapper), { scrollHeight: 2000, clientHeight: 500, scrollTop: 0 })
+    const el = containerOf(wrapper)
+    const geo = fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 0 })
 
     await wrapper.setProps({ currentSessionId: 's2' })
     await wrapper.setProps({ messages: msgs(1, 2) })
@@ -516,6 +686,13 @@ describe('ChatMessageList — "new messages" hint is not fooled by prepends', ()
     document.body.click()
     await nextTick()
     expect(wrapper.find('.scroll-fab-group').exists()).toBe(false)
+
+    // Real user gesture: mousedown → scroll to a mid-list position → release.
+    await wrapper.get('.chat-messages').trigger('mousedown')
+    geo.scrollTop = 300
+    el.dispatchEvent(new Event('scroll'))
+    document.dispatchEvent(new MouseEvent('mouseup'))
+    await nextTick()
 
     await wrapper.setProps({ messages: msgs(1, 2, 3) })
 
@@ -610,6 +787,133 @@ describe('ChatMessageList — older history prefetches before the top edge', () 
   })
 })
 
+describe('ChatMessageList — follow resumes on explicit live intent', () => {
+  /** Establish a real user-scroll "away from bottom" state. */
+  async function userScrollAway(
+    wrapper: ReturnType<typeof mountList>,
+    el: HTMLElement,
+    geo: Geometry,
+    top = 300,
+  ) {
+    await wrapper.get('.chat-messages').trigger('mousedown')
+    geo.scrollTop = top
+    el.dispatchEvent(new Event('scroll'))
+    document.dispatchEvent(new MouseEvent('mouseup'))
+    await nextTick()
+  }
+
+  it('jumping to the generating message re-enables follow', async () => {
+    const originalScrollIntoView = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = vi.fn()
+    try {
+      const wrapper = mountList({
+        messages: [
+          { id: 1, role: 'user', content: 'question' },
+          { id: 2, role: 'assistant', streaming: true, content: 'answer' },
+        ],
+      })
+      const el = containerOf(wrapper)
+      const geo = fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 300 })
+      await userScrollAway(wrapper, el, geo)
+      const vm = wrapper.vm as unknown as {
+        shouldStayPinned: () => boolean
+        scrollToGenerating: () => void
+      }
+      expect(vm.shouldStayPinned()).toBe(false)
+
+      vm.scrollToGenerating()
+      await nextTick()
+
+      expect(vm.shouldStayPinned()).toBe(true)
+      wrapper.unmount()
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView
+    }
+  })
+
+  it('a streaming turn keeps a real user scroll-away paused while tokens grow', async () => {
+    // The core "never yank a reader" guarantee: within the SAME turn, a user
+    // gesture away from the bottom stays respected as content grows.
+    const wrapper = mountList({
+      messages: [
+        { id: 1, role: 'user', content: 'question' },
+        { id: 2, role: 'assistant', streaming: true, content: 'a' },
+      ],
+    })
+    const el = containerOf(wrapper)
+    const geo = fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 300 })
+    await userScrollAway(wrapper, el, geo)
+    const vm = wrapper.vm as unknown as { shouldStayPinned: () => boolean }
+    expect(vm.shouldStayPinned()).toBe(false)
+
+    // Same tail row, still streaming: only its content grows.
+    await wrapper.setProps({
+      messages: [
+        { id: 1, role: 'user', content: 'question' },
+        { id: 2, role: 'assistant', streaming: true, content: 'a much longer answer' },
+      ],
+    })
+    await flushRestore()
+
+    expect(vm.shouldStayPinned()).toBe(false)
+    expect(geo.scrollTop).toBe(300)
+    wrapper.unmount()
+  })
+
+  it('a new streaming turn does not yank while the user is still holding the scroll', async () => {
+    const previous = [
+      { id: 1, role: 'user', content: 'old question' },
+      { id: 2, role: 'assistant', content: 'old answer' },
+    ]
+    const wrapper = mountList({ messages: previous })
+    const el = containerOf(wrapper)
+    const geo = fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 300 })
+    await userScrollAway(wrapper, el, geo)
+    await wrapper.get('.chat-messages').trigger('mousedown')
+    const vm = wrapper.vm as unknown as { shouldStayPinned: () => boolean }
+    expect(vm.shouldStayPinned()).toBe(false)
+
+    await wrapper.setProps({
+      messages: [
+        ...previous,
+        { id: 3, role: 'assistant', streaming: true, content: 'next answer' },
+      ],
+    })
+    await flushRestore()
+
+    // Still dragging: the latched pause must survive this turn boundary.
+    expect(vm.shouldStayPinned()).toBe(false)
+    document.dispatchEvent(new MouseEvent('mouseup'))
+    wrapper.unmount()
+  })
+
+  it('a new streaming turn clears a pause left by reading history in the previous turn', async () => {
+    const previous = [
+      { id: 1, role: 'user', content: 'old question' },
+      { id: 2, role: 'assistant', content: 'old answer' },
+    ]
+    const wrapper = mountList({ messages: previous })
+    const el = containerOf(wrapper)
+    const geo = fakeGeometry(el, { scrollHeight: 2000, clientHeight: 500, scrollTop: 300 })
+    await userScrollAway(wrapper, el, geo)
+    const vm = wrapper.vm as unknown as { shouldStayPinned: () => boolean }
+    expect(vm.shouldStayPinned()).toBe(false)
+
+    // A new turn begins (new streaming row at the tail).
+    await wrapper.setProps({
+      messages: [
+        ...previous,
+        { id: 3, role: 'assistant', streaming: true, content: 'next answer' },
+      ],
+    })
+    await flushRestore()
+
+    expect(vm.shouldStayPinned()).toBe(true)
+    expect(geo.scrollTop).toBeGreaterThan(300)
+    wrapper.unmount()
+  })
+})
+
 describe('ChatMessageList — prepend does not fight a programmatic scroll', () => {
   /**
    * The bug this pins: the top-band prefetch fires while "scroll to top" is
@@ -699,6 +1003,8 @@ describe('ChatMessageList — prepend does not fight a programmatic scroll', () 
     // out keeps this file from leaving the flag armed for anything appended
     // after it; the alternative (a test-only reset exported from the SFC) puts
     // test surface into production code for no other reason.
+    // Deliberate: this is cleanup, not an assertion — there is no condition to
+    // observe (the flag is module-private), so the fixed wait stays.
     await new Promise((r) => setTimeout(r, SCROLL_STOP_MS + 100))
   })
 })

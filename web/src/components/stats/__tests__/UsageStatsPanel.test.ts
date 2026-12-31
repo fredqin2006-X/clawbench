@@ -155,17 +155,11 @@ async function mountPanel() {
   return wrapper
 }
 
-/**
- * Poll until `cond` holds. Used for the delayed-skeleton gate, which is
- * time-based by design: a fixed `waitForTimeout` would either flake on a loaded
- * machine or waste time on an idle one.
- */
+/** Poll until `cond` holds (reactive updates may need a couple of ticks). */
 async function waitFor(cond: () => boolean, timeoutMs = 3000): Promise<void> {
-  const start = Date.now()
-  while (!cond()) {
-    if (Date.now() - start > timeoutMs) throw new Error('waitFor timed out')
-    await new Promise(r => setTimeout(r, 20))
-  }
+  await vi.waitFor(() => {
+    expect(cond(), 'waitFor timed out').toBe(true)
+  }, { timeout: timeoutMs })
 }
 
 describe('UsageStatsPanel', () => {
@@ -367,8 +361,10 @@ describe('UsageStatsPanel', () => {
     expect(text).toContain('glm-4.6')
     expect(text).toContain('CodeBuddy')
     expect(text).toContain('5')
-    // Flush the debounced reload scheduled by setDims so no timer leaks.
-    await new Promise(r => setTimeout(r, 350))
+    // Wait out the debounced reload scheduled by setDims so no timer leaks.
+    await vi.waitFor(() => {
+      expect(mockApiGet).toHaveBeenCalled()
+    })
   })
 
   it('defaults to a single selected metric column (total)', () => {
@@ -399,10 +395,13 @@ describe('UsageStatsPanel', () => {
       ],
     }))
     const wrapper = await mountPanel()
-    await new Promise(r => setTimeout(r, 400))
+    // The chart type change schedules a debounced reload (300ms); wait for the
+    // chart to actually render rather than sleeping past the debounce.
+    await vi.waitFor(() => {
+      expect(wrapper.findAll('.usage-chart-stub').length).toBeGreaterThan(0)
+    })
     const text = wrapper.text()
     expect(text).not.toContain('所选时间段内暂无用量数据')
-    expect(wrapper.findAll('.usage-chart-stub').length).toBeGreaterThan(0)
   })
 
   it('renders a scope selector and hides the project dim in project scope', async () => {
@@ -524,7 +523,12 @@ describe('UsageStatsPanel', () => {
 
     expect(metricTrigger.text()).toContain('总 Tokens +2')
 
-    await new Promise(r => setTimeout(r, 350)) // debounced reload
+    // Debounced reload (300ms): wait until a request carrying all three columns
+    // has been issued.
+    await vi.waitFor(() => {
+      const urls = mockApiGet.mock.calls.map(c => String(c[0]))
+      expect(urls.some(u => u.includes('metrics=total') && u.includes('metrics=input') && u.includes('metrics=output'))).toBe(true)
+    })
     const url = mockApiGet.mock.calls[mockApiGet.mock.calls.length - 1][0] as string
     const parsed = new URLSearchParams(url.split('?')[1])
     expect(parsed.getAll('metrics')).toEqual(['total', 'input', 'output'])
@@ -632,9 +636,9 @@ describe('UsageStatsPanel', () => {
     expect(dateInputs.length).toBe(2)
   })
 
-  // --- Skeleton on range/filter switch ---
+  // --- Skeleton only on first load; a refresh keeps the old numbers ---
 
-  it('shows a skeleton and drops the previous range\'s numbers while switching', async () => {
+  it('keeps the previous range\'s numbers while switching and swaps them in place', async () => {
     mockApiGet.mockResolvedValue(mockResponse({
       totals: { input: 0, output: 0, total: 987_654, cacheHit: 0, cacheMiss: 0, credit: 0, costUsd: 0, messageCnt: 1 },
       rows: [{ key: { model: 'glm' }, input: 0, output: 0, total: 987_654, cacheHit: 0, cacheMiss: 0, credit: 0, costUsd: 0, messageCnt: 1 }],
@@ -643,7 +647,8 @@ describe('UsageStatsPanel', () => {
     expect(wrapper.text()).toContain('987.7K')
     expect(wrapper.find('.skeleton-stub').exists()).toBe(false)
 
-    // Second query hangs: this is the "silently stuck" case the skeleton is for.
+    // Second query hangs: an already-rendered panel must keep its content and
+    // never swap to the skeleton while the new range loads.
     // Every call gets its own resolver — aborting a request does not reject the
     // mock's promise, so a single shared resolver would leave earlier ones
     // pending forever and leak into the next test.
@@ -654,15 +659,15 @@ describe('UsageStatsPanel', () => {
     stats.setRange({ rangeKey: '7d' })
     await nextTick()
 
-    // Before the delay elapses the old numbers stay — a fast local query must
-    // not flash grey blocks.
     expect(wrapper.find('.skeleton-stub').exists()).toBe(false)
     expect(wrapper.text()).toContain('987.7K')
 
-    await waitFor(() => wrapper.find('.skeleton-stub').exists())
-    // Once the skeleton takes over, the stale numbers must be gone: showing
-    // them under the new range chip is exactly what read as "frozen".
-    expect(wrapper.text()).not.toContain('987.7K')
+    // Let any reactive update settle: still no skeleton, old numbers stay
+    // until the answer lands.
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.find('.skeleton-stub').exists()).toBe(false)
+    expect(wrapper.text()).toContain('987.7K')
 
     expect(pending.length).toBeGreaterThan(0)
     for (const release of pending) {
@@ -677,10 +682,13 @@ describe('UsageStatsPanel', () => {
     expect(wrapper.text()).toContain('1.0K')
   })
 
-  it('skips the table rows for a trend query (trend responses carry no rows)', async () => {
+  it('shows the skeleton on the first load (no data yet)', async () => {
+    // Drop the data the shared composable kept from an earlier test: a panel
+    // with nothing to show is the only case that gets the placeholder.
+    const stats = useUsageStats()
+    stats.resetUsageStats()
     const pending: ((v: unknown) => void)[] = []
     mockApiGet.mockImplementation(() => new Promise(r => { pending.push(r as (v: unknown) => void) }))
-    const stats = useUsageStats()
     stats.setChartType('trend')
     await nextTick()
 
@@ -717,8 +725,10 @@ describe('UsageStatsPanel', () => {
     expect(cellTexts).toContain('2.5M')
     expect(cellTexts).toContain('800.0K')
     expect(cellTexts).toContain('3.3M')
-    // Flush the debounced reload scheduled by setMetrics so no timer leaks.
-    await new Promise(r => setTimeout(r, 350))
+    // Wait out the debounced reload scheduled by setMetrics so no timer leaks.
+    await vi.waitFor(() => {
+      expect(mockApiGet).toHaveBeenCalled()
+    })
   })
 
   describe('the stacked-overview breakpoint follows the UI scale', () => {

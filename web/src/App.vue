@@ -398,7 +398,7 @@
                        session row = quote into THAT session), so their
                        highlights must not share one range. -->
                   <div class="chat-col" :class="{ 'chat-drop-active': chatDropActive }" @dragenter="onChatColDragEnter" @dragover="onChatColDragOver" @dragleave="onChatColDragLeave" @drop="onChatColDrop">
-                  <div class="chat-title-bar">
+                  <div class="chat-title-bar" :data-state="titleBarState">
                     <!-- Session switch in flight: identity was cleared and the
                          new session's metadata has not arrived yet. Stand in
                          with a skeleton instead of flashing a placeholder (the
@@ -407,6 +407,16 @@
                       <div class="skeleton-block skeleton-circle chat-title-skeleton-avatar"></div>
                       <div class="skeleton-block chat-title-skeleton-title"></div>
                     </template>
+                    <template v-else>
+                    <!-- 只读壳（归档会话 / 定时任务执行）：顶栏换内容不换元素 ——
+                         同一个 .chat-title-bar 的第三种 / 第二种状态，底色与左缘
+                         色条由 [data-state] 给，右侧侧栏按钮照旧在。 -->
+                    <ChatReadOnlyBanner
+                      v-if="isReadOnlySession"
+                      :mode="readOnlyMode"
+                      :task-name="sessionIdentity.currentSessionTask.value?.taskName || ''"
+                      :at="sessionIdentity.currentSessionTask.value?.at || ''"
+                    />
                     <template v-else>
                     <!-- Group sessions: the header shows an overlapping avatar
                          stack (host first, then members) with a trailing "+"
@@ -479,6 +489,7 @@
                       <span class="chat-title-name-text">{{ sessionIdentity.currentSessionTitle.value || t('chat.sessionRename.untitled') }}</span>
                       <Pencil :size="12" />
                     </button>
+                    </template>
                     </template>
                     <!-- Re-open affordance for the session sidebar, right-most in
                          the bar. ONLY rendered while the sidebar is collapsed on
@@ -887,6 +898,7 @@ import InertPathPicker from './components/file/InertPathPicker.vue'
 import Lightbox from './components/media/Lightbox.vue'
 import BlockLandscape from './components/common/BlockLandscape.vue'
 import ChatPanelContent from './components/chat/ChatPanelContent.vue'
+import ChatReadOnlyBanner from './components/chat/ChatReadOnlyBanner.vue'
 import FileManagerContent from './components/file/FileManagerContent.vue'
 import FavoriteRow from './components/file/FavoriteRow.vue'
 import { useFavorites } from './composables/useFavorites'
@@ -921,7 +933,7 @@ import { useChatBridge, setChatRevealHandler } from './composables/useChatBridge
 import { setOpenSessionHandler, usePendingTarget, usePickerIntent, confirmTarget, cancelTarget } from './composables/useConversationTarget.ts'
 import SessionPickerDialog from './components/common/SessionPickerDialog.vue'
 import TranslateSheet from './components/common/TranslateSheet.vue'
-import { useTaskTab, registerSwitchTab, onTaskEvent } from '@/composables/useTaskTab.ts'
+import { useTaskTab, registerSwitchTab, registerTaskJumpOrigin, onTaskEvent } from '@/composables/useTaskTab.ts'
 import { appDataScope, bumpDataRevision, useDataRefresh } from '@/composables/useDataRevision'
 import { setPendingMessageNavigation } from '@/composables/useMessageNavigation.ts'
 import { useTabDrawer, onTabSwitch, resetTabDrawerState } from '@/composables/useTabDrawer.ts'
@@ -989,7 +1001,7 @@ import { useCompletionPopover } from './composables/useCompletionPopover'
 import ConnectionOverlay from './components/common/ConnectionOverlay.vue'
 import { useUpgrade } from './composables/useUpgrade'
 import { useEdgeSwipeBack } from './composables/useEdgeSwipeBack'
-import { handleBackNavigation, canNavigateBack, requestExitConfirm, canNavigateBackOverlay, handleBackNavigationOverlay } from './composables/useBackHandler'
+import { handleBackNavigation, canNavigateBack, requestExitConfirm, canNavigateBackOverlay, handleBackNavigationOverlay, registerBackHandler, type BackTier } from './composables/useBackHandler'
 import { getLastOverlayScopeTarget, installOverlayScopeTracker } from './composables/overlayScope'
 import { useNavigationContext } from './composables/useNavigationContext'
 import { setPendingSettingsCategory } from './composables/useSettingsNavigation'
@@ -1106,6 +1118,16 @@ import './assets/tooltip.css'
 // Dock button/badge primitives are global (shared between this file and the
 // DockTabButton component) — see the file header for why scoped rules cannot.
 import './assets/dock.css'
+import {
+  putProjectSnapshot,
+  getProjectSnapshot,
+  invalidateProjectSnapshot,
+  clearProjectSnapshots,
+  patchProjectSnapshot,
+  armChatHydration,
+  armSessionListHydration,
+  type ProjectSnapshot,
+} from './composables/useProjectSwitchCache'
 
 const isAuthenticated = ref<boolean | null>(null)
 const { t } = useI18n()
@@ -1124,14 +1146,77 @@ const chatRailLabelIsCjk = computed(() => /[\u3400-\u9fff]/.test(chatRailLabel.v
 // Arm the global 401→/login redirect only once the user is authenticated.
 // The mount-time /api/me check (isAuthenticated still null) and the login
 // page itself never trigger it.
-watch(isAuthenticated, (v) => setAuthRedirectEnabled(v === true), { immediate: true })
+watch(isAuthenticated, (v) => {
+  setAuthRedirectEnabled(v === true)
+  if (v === false) clearProjectSnapshots()
+}, { immediate: true })
 
 // SPA hot project switch: key forces Vue to destroy/rebuild the app-container subtree
 const projectKey = ref('initial')
 const switchingProject = ref(false)
 const navigationByProject = new Map()
+// Incremented on every completed project switch; background callbacks compare
+// against it so a slow response from an older switch is dropped instead of
+// painting into the newer project.
+let switchGeneration = 0
 
-async function hotSwitchProject(newProjectPath: string, pendingSessionId?: string | null, pendingTaskNav?: { taskId: string; executionId?: string } | null) {
+/** Capture the lightweight UI state of the project being left. */
+function buildProjectSnapshot(path: string) {
+  const st = store.state
+  const snap: ProjectSnapshot = {
+    version: 1,
+    savedAt: Date.now(),
+    projectPath: path,
+    projectName: st.projectName,
+    rootPaths: [...(st.rootPaths || [])],
+    homeDir: st.homeDir,
+    limits: {
+      uploadMaxSizeMB: st.uploadMaxSizeMB,
+      uploadMaxFiles: st.uploadMaxFiles,
+      chatInitialMessages: st.chatInitialMessages,
+      chatPageSize: st.chatPageSize,
+      sessionMaxCount: st.sessionMaxCount,
+      recentProjectsMaxCount: st.recentProjectsMaxCount,
+      groupMaxMembers: st.groupMaxMembers,
+    },
+    sessionCount: st.sessionCount,
+    chatUnreadCount: st.chatUnreadCount,
+    taskUnreadCount: st.taskUnreadCount,
+    todoOpenCount: st.todoOpenCount,
+    taskRunning: st.taskRunning,
+    terminalSessionCount: st.terminalSessionCount,
+    portForwardEnabledCount: st.portForwardEnabledCount,
+    gitBranch: st.gitBranch,
+    gitHead: st.gitHead,
+    gitDirty: st.gitDirty,
+    gitWorkingTreeChangeCount: st.gitWorkingTreeChangeCount,
+    tasks: st.tasks,
+    hostApps: hostApps.value,
+  }
+  const sid = sessionIdentity.currentSessionId.value
+  if (sid) {
+    snap.currentSession = {
+      id: sid,
+      title: sessionIdentity.currentSessionTitle.value,
+      backend: sessionIdentity.currentBackend.value,
+      sessionType: sessionIdentity.currentSessionType.value,
+      archived: sessionIdentity.currentSessionArchived.value,
+      task: sessionIdentity.currentSessionTask.value,
+      agentId: sessionIdentity.currentAgentId.value,
+      modelId: sessionIdentity.currentModelId.value,
+      modelName: sessionIdentity.currentModelName.value,
+      autoApprove: sessionIdentity.autoApprove.value,
+      cruise: sessionIdentity.cruise.value,
+    }
+  }
+  const chat = chatPanelContentRef.value?.getChatSnapshot?.()
+  if (chat?.sessionId) snap.chat = chat
+  const list = sessionSidebarRef.value?.getSessionListSnapshot?.()
+  if (list) snap.sessionList = list
+  return snap
+}
+
+async function hotSwitchProject(newProjectPath: string, pendingSessionId?: string | null, pendingTaskNav?: { taskId: string; executionId?: string } | null, pendingArchived?: boolean) {
   // A live meeting cannot survive a project switch, so the switch is refused
   // until it ends. Every audio segment the recorder uploads and the transcript
   // socket are answered for the CURRENT project only — the server resolves
@@ -1163,7 +1248,11 @@ async function hotSwitchProject(newProjectPath: string, pendingSessionId?: strin
   const previousProjectPath = store.state.projectRoot
   if (previousProjectPath) {
     navigationByProject.set(previousProjectPath, navigation.snapshot())
+    // Capture BEFORE setProject() clears the store. The snapshot is what lets
+    // switching back paint the previous screen immediately.
+    putProjectSnapshot(previousProjectPath, buildProjectSnapshot(previousProjectPath))
   }
+  const snapshot = getProjectSnapshot(newProjectPath)
   // Suppress panel persistence for the whole switch. setProject() below resets
   // the store, which nulls `currentFile` and fires the "file closed → fall back
   // to the file manager" watcher; without this guard that watcher would rewrite
@@ -1188,9 +1277,12 @@ async function hotSwitchProject(newProjectPath: string, pendingSessionId?: strin
   }
   try {
   // ── Phase 1: Fade out ──
+  // A cache hit paints the previous screen immediately, so the fixed fade wait
+  // only exists for uncached projects where the new tree would otherwise flash
+  // empty.
   switchingProject.value = true
   await nextTick()
-  await new Promise(r => setTimeout(r, 150))
+  if (!snapshot) await new Promise(r => setTimeout(r, 150))
 
   // ── Phase 2: POST to backend — now returns full init data (roots, homeDir, config) ──
   // Note: do NOT clearOpenFile() here. It runs before setProject(), so it would
@@ -1205,6 +1297,7 @@ async function hotSwitchProject(newProjectPath: string, pendingSessionId?: strin
     switchingProject.value = false
     const msgKey = (err as Error & { msgKey?: string })?.msgKey
     if (msgKey === 'NotADirectory') {
+      invalidateProjectSnapshot(newProjectPath)
       toast.show(t('appHeader.projectPathNotFound'), { icon: 'warning', type: 'error', duration: 3000 })
       fetch('/api/recent-projects', {
         method: 'DELETE',
@@ -1215,6 +1308,7 @@ async function hotSwitchProject(newProjectPath: string, pendingSessionId?: strin
       // The project path exists in the session DB but is no longer under the
       // configured root paths — e.g. a cross-project session row pointing at a
       // project the admin has since removed from the roots.
+      invalidateProjectSnapshot(newProjectPath)
       toast.show(t('appHeader.projectPathNotAllowed'), { icon: 'warning', type: 'error', duration: 3000 })
     } else {
       toast.show(t('appHeader.switchProjectFailed', { error: (err as Error).message }), { icon: 'warning', type: 'error', duration: 3000 })
@@ -1251,6 +1345,40 @@ async function hotSwitchProject(newProjectPath: string, pendingSessionId?: strin
   completionPopover.reset()
   // Drop the live staged input now that it is snapshotted (see above).
   leaveInputDraft(leavingSessionId)
+  // ── Phase 3b: restore the cached snapshot (if any) ──
+  const generation = ++switchGeneration
+  const canRestoreSession = !!snapshot && (!pendingSessionId || snapshot.currentSession?.id === pendingSessionId)
+  if (snapshot) {
+    const st = store.state
+    if (typeof snapshot.sessionCount === 'number') st.sessionCount = snapshot.sessionCount
+    if (typeof snapshot.chatUnreadCount === 'number') st.chatUnreadCount = snapshot.chatUnreadCount
+    if (typeof snapshot.taskUnreadCount === 'number') st.taskUnreadCount = snapshot.taskUnreadCount
+    if (typeof snapshot.todoOpenCount === 'number') st.todoOpenCount = snapshot.todoOpenCount
+    if (typeof snapshot.taskRunning === 'boolean') st.taskRunning = snapshot.taskRunning
+    if (typeof snapshot.terminalSessionCount === 'number') st.terminalSessionCount = snapshot.terminalSessionCount
+    if (typeof snapshot.portForwardEnabledCount === 'number') st.portForwardEnabledCount = snapshot.portForwardEnabledCount
+    if (typeof snapshot.gitBranch === 'string') st.gitBranch = snapshot.gitBranch
+    if (typeof snapshot.gitHead === 'string') st.gitHead = snapshot.gitHead
+    if (typeof snapshot.gitDirty === 'boolean') st.gitDirty = snapshot.gitDirty
+    if (typeof snapshot.gitWorkingTreeChangeCount === 'number') st.gitWorkingTreeChangeCount = snapshot.gitWorkingTreeChangeCount
+    if (Array.isArray(snapshot.tasks)) st.tasks = snapshot.tasks as typeof st.tasks
+    if (canRestoreSession && snapshot.currentSession) {
+      const cs = snapshot.currentSession
+      sessionIdentity.currentSessionId.value = cs.id
+      sessionIdentity.currentSessionTitle.value = cs.title
+      sessionIdentity.currentBackend.value = cs.backend
+      sessionIdentity.currentSessionType.value = cs.sessionType
+      sessionIdentity.currentSessionArchived.value = cs.archived
+      sessionIdentity.currentSessionTask.value = cs.task as typeof sessionIdentity.currentSessionTask.value
+      sessionIdentity.currentAgentId.value = cs.agentId
+      sessionIdentity.currentModelId.value = cs.modelId
+      sessionIdentity.currentModelName.value = cs.modelName
+      sessionIdentity.autoApprove.value = cs.autoApprove
+      sessionIdentity.cruise.value = cs.cruise
+    }
+    if (canRestoreSession && snapshot.chat) armChatHydration(snapshot.chat)
+    if (snapshot.sessionList) armSessionListHydration(resolvedProjectPath, snapshot.sessionList)
+  }
   // Navigation context is a module-level singleton, so it survives the
   // keyed project subtree replacement. Never carry a return target from the
   // previous project into the newly selected project.
@@ -1311,7 +1439,15 @@ async function hotSwitchProject(newProjectPath: string, pendingSessionId?: strin
   // actually clicked. Without it, initSessionFromAPI() resolves the project's
   // remembered/most-recent session and Phase 7 then switches away from it —
   // two different conversations in one jump (the cross-project flicker).
-  await sessionIdentity.initSessionFromAPI(pendingSessionId)
+  //
+  // Snapshot hit with a matching session: identity and first screen are already
+  // on screen, so do not block the landing on this request; agents refresh in
+  // the background. Any other case keeps the blocking resolution.
+  if (snapshot && canRestoreSession && !pendingSessionId) {
+    void useAgents().loadAgents().catch(() => {})
+  } else {
+    await sessionIdentity.initSessionFromAPI(pendingSessionId)
+  }
   // Restore the new project's session draft now that identity is resolved.
   // The project switch bypasses the session manager (which does this on a
   // session switch), so the restore has to happen here; without it the
@@ -1327,7 +1463,23 @@ async function hotSwitchProject(newProjectPath: string, pendingSessionId?: strin
     loadConfig(),
     loadSSHInfo(),
     loadTerminalStatus(),
-  ])
+  ]).then(() => {
+    if (generation !== switchGeneration || store.state.projectRoot !== resolvedProjectPath) return
+    patchProjectSnapshot(resolvedProjectPath, {
+      sessionCount: store.state.sessionCount,
+      chatUnreadCount: store.state.chatUnreadCount,
+      taskUnreadCount: store.state.taskUnreadCount,
+      todoOpenCount: store.state.todoOpenCount,
+      taskRunning: store.state.taskRunning,
+      terminalSessionCount: store.state.terminalSessionCount,
+      portForwardEnabledCount: store.state.portForwardEnabledCount,
+      gitBranch: store.state.gitBranch,
+      gitHead: store.state.gitHead,
+      gitDirty: store.state.gitDirty,
+      gitWorkingTreeChangeCount: store.state.gitWorkingTreeChangeCount,
+      tasks: store.state.tasks,
+    })
+  })
   // Workspace restore is awaited so `currentFile` is populated BEFORE the
   // remembered panel is applied — a remembered 'view' panel is only meaningful
   // once the file it should display actually exists in state.
@@ -1351,10 +1503,10 @@ async function hotSwitchProject(newProjectPath: string, pendingSessionId?: strin
   // project's tab, and writing `currentPanelTab` would record the NEWER project's
   // panel under this one's key. The latest completed switch owns the landing
   // state, so this one stands down.
-  if (store.state.projectRoot === resolvedProjectPath) {
+  if (generation === switchGeneration && store.state.projectRoot === resolvedProjectPath) {
     await appList
     // 等清单期间可能又完成了一次切换（见上面的重入守卫），重判一次再落地。
-    if (store.state.projectRoot === resolvedProjectPath) applyProjectPanel(resolvedProjectPath)
+    if (generation === switchGeneration && store.state.projectRoot === resolvedProjectPath) applyProjectPanel(resolvedProjectPath)
   }
   // Re-enable panel persistence before Phase 7: a pending navigation switches to
   // tasks or opens a session, and THAT landing panel is what the user should come
@@ -1381,12 +1533,7 @@ async function hotSwitchProject(newProjectPath: string, pendingSessionId?: strin
     } catch {
       // Proceed anyway — the task list may already be populated
     }
-    switchTab('tasks')
-    navigateToTaskSettings(Number(pendingTaskNav.taskId))
-    if (pendingTaskNav.executionId) {
-      // openExecDetail without execData will auto-fetch from API via refreshExecDetail
-      openExecDetail(pendingTaskNav.executionId)
-    }
+    await jumpToTaskExecution(Number(pendingTaskNav.taskId), pendingTaskNav.executionId)
   } else if (pendingSessionId) {
     // Open the session the cross-project tab targeted. Pass the (now-current)
     // project path so the mark-as-read call can prove ownership — without it
@@ -1397,6 +1544,11 @@ async function hotSwitchProject(newProjectPath: string, pendingSessionId?: strin
       currentSessionId: sessionIdentity.currentSessionId,
       sessionId: pendingSessionId,
       projectPath: resolvedProjectPath,
+      // An archived target (search hit from another project) opens in the
+      // read-only shell: the switch must carry includeArchived, or the history
+      // fetch answers 404 (archived rows are hidden without it) and the jump
+      // lands on a different session.
+      includeArchived: !!pendingArchived,
       switchTab,
       switchSession: sessionIdentity.switchSession,
       // Already on the target (Phase 6 resolved identity to the armed session
@@ -2088,12 +2240,7 @@ function handleOpenTask(e: Event) {
   const { taskId, executionId, projectPath } = detail
 
   const navigateToTask = () => {
-    switchTab('tasks')
-    navigateToTaskSettings(Number(taskId))
-    if (executionId) {
-      // openExecDetail without execData will auto-fetch from API via refreshExecDetail
-      openExecDetail(executionId)
-    }
+    void jumpToTaskExecution(Number(taskId), executionId)
   }
 
   const crossProject = !!projectPath && projectPath !== store.state.projectRoot
@@ -2196,6 +2343,7 @@ import { createWorkflowSpeakerResolver } from '@/components/workflow/speakers'
 import WorkflowAvatarStack from '@/components/workflow/WorkflowAvatarStack.vue'
 import { useWorkflowRunAgents } from '@/components/workflow/runAgents'
 import { requestNewWorkflow, requestOpenSnapshot, requestOpenWorkflow } from '@/components/workflow/newRequest'
+import { requestOpenWorkflowNode } from '@/components/workflow/nodeRequest'
 
 /**
  * "The chat panel just became visible showing the current session" ⇒ mark it
@@ -2265,7 +2413,12 @@ const {
   refresh: refreshGroupMembers,
 } = useGroupMembers(sessionIdentity.currentSessionId)
 const isGroupSession = computed(() => sessionIdentity.currentSessionType.value === 'group')
-const isWorkflowSession = computed(() => sessionIdentity.currentSessionType.value === 'workflow')
+const isWorkflowSession = computed(() => sessionIdentity.currentSessionType.value === 'workflow' || sessionIdentity.currentSessionType.value === 'workflow_cron')
+// 只读壳（归档会话 / 定时任务执行）：拖进来的附件与引用没有落点，整列不接。
+const isReadOnlySession = computed(() => sessionIdentity.currentSessionReadOnly.value)
+// 顶栏三态：普通 = normal，只读两态按模式换样式（定时任务 = scheduled，归档 = archived）。
+const readOnlyMode = computed(() => (sessionIdentity.currentSessionArchived.value ? 'archived' : 'scheduled'))
+const titleBarState = computed(() => (isReadOnlySession.value ? readOnlyMode.value : 'normal'))
 const { agentIds: workflowRunAgentIds } = useWorkflowRunAgents(
   sessionIdentity.currentSessionId,
   isWorkflowSession,
@@ -2683,8 +2836,36 @@ watch(featureDisabledDockTabs, (set) => {
   const current = isWideScreen.value ? leftTab.value : activeTab.value
   if (isDockTabId(current) && set.has(current)) switchTab('browse')
 })
-const { navigateToTaskSettings, openExecDetail, loadTasks } = useTaskTab()
+const { navigateToTaskSettings, loadTasks } = useTaskTab()
+
+/**
+ * 深链落到一条任务执行：打开任务详情；有会话就跳到那条会话（没有会话的脚本
+ * 阶段执行只停在任务详情）。
+ *
+ * 执行原本没有独立详情页——它本来就是一条会话（会话内执行 / 每跑一次新建的
+ * ⏰ 会话 / 工作流运行会话），由聊天面板渲染（定时任务会话走只读壳）。执行行
+ * 的 sessionId 要现查：深链只带 taskId + executionId。
+ */
+async function jumpToTaskExecution(taskId: number, executionId?: string) {
+  switchTab('tasks')
+  navigateToTaskSettings(taskId)
+  if (!executionId) return
+  try {
+    const resp = await fetch(`/api/tasks/${taskId}/executions?limit=50`)
+    if (!resp.ok) return
+    const data = await resp.json()
+    const exec = (data.executions || []).find((e: { id: number }) => String(e.id) === String(executionId)) as { sessionId?: string } | undefined
+    if (!exec?.sessionId) return
+    await sessionIdentity.switchSession(exec.sessionId, undefined, { includeArchived: true })
+    sessionIdentity.openChatPanel()
+  } catch (err) {
+    appLog.w(TAG, 'jumpToTaskExecution failed, staying on the task detail', err)
+  }
+}
 registerSwitchTab(switchTab)
+// 任务执行 → 会话：窄屏下把任务页记成返回来源（宽屏左栏本来就在任务页，见
+// useTaskHistory.openDetail）。pin 住 tab，同 recordNotificationOrigin 的写法。
+registerTaskJumpOrigin(() => beginExternalJump('task', surfaceLabel('task'), { tab: 'tasks' }))
 
 // Wire up WS global events
 const { onEvent, isReplayingEvents, init: initGlobalEvents, destroy: destroyGlobalEvents } = useGlobalEvents()
@@ -3371,7 +3552,49 @@ function handleOpenFromSearch(session: SessionSearchResult, messageId?: number) 
     sessionIdentity.sessionDrawer.close()
     return
   }
-  handleSessionSelect(session.session_id, session.backend)
+  // 工作流节点会话（隐藏行，session_type='workflow_node'）：它不是普通会话，
+  // 切过去会被当成单聊（看不见节点视图，历史也是空的）。它属于某条运行里的
+  // 某次节点执行，所以改成：打开那条运行会话 + 请聊天面板进那个节点的视图。
+  // 命中消息的跳转已在上面按节点会话 id 挂好，节点视图打开后消费。
+  if (session.session_type === 'workflow_node' && session.workflow_target?.run_session_id) {
+    const target = session.workflow_target
+    requestOpenWorkflowNode({
+      sessionId: target.run_session_id,
+      nodeId: target.node_id,
+      name: target.node_name || target.node_id,
+      execId: target.exec_id || '',
+    })
+    if (target.run_archived) {
+      sessionIdentity.switchSession(target.run_session_id, undefined, { includeArchived: true })
+      sessionIdentity.sessionDrawer.close()
+      switchTab('chat')
+      return
+    }
+    handleSessionSelect(target.run_session_id, session.backend, session.project_path || undefined)
+    return
+  }
+  // 归档会话：进只读壳（GET /api/ai/chat?include_archived=1），不恢复、不占
+  // 会话名额。恢复是只读壳里（或检索页的「恢复会话」）的另一个动作。
+  if (session.archived) {
+    // Cross-project archived hit (issue #883): the project cookie must move
+    // first, then the read-only shell opens the target — carrying
+    // includeArchived through the pending jump so the very first history load
+    // uses include_archived=1.
+    if (session.project_path && session.project_path !== store.state.projectRoot) {
+      sessionIdentity.sessionDrawer.close()
+      hotSwitchProject(session.project_path, session.session_id, null, true).catch(() => {
+        appLog.w(TAG, 'cross-project archived session switch failed')
+      })
+      return
+    }
+    sessionIdentity.switchSession(session.session_id, undefined, { includeArchived: true })
+    sessionIdentity.sessionDrawer.close()
+    switchTab('chat')
+    return
+  }
+  // The owning project rides along: handleSessionSelect switches projects first
+  // when it differs from the current one (cross-project search hit, issue #883).
+  handleSessionSelect(session.session_id, session.backend, session.project_path || undefined)
 }
 
 async function handleRenameSession() {
@@ -3411,7 +3634,7 @@ async function handleResumeFromSearch(session: SessionSearchResult) {
     const resp = await fetch('/api/ai/session/resume', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: session.session_id }),
+      body: JSON.stringify({ session_id: session.session_id, project_path: session.project_path || undefined }),
     })
     if (!resp.ok) {
       const data = await resp.json().catch(() => ({}))
@@ -3423,7 +3646,7 @@ async function handleResumeFromSearch(session: SessionSearchResult) {
       return
     }
     sessionSearchDrawer.close()
-    handleSessionSelect(session.session_id, session.backend)
+    handleSessionSelect(session.session_id, session.backend, session.project_path || undefined)
   } catch {
     toast.show(gt('sessionSearch.resumeFailed'), { icon: 'warning', type: 'error' })
   }
@@ -4103,66 +4326,57 @@ async function handleNavigateDir(path: string) {
 // machine can *ask* whether an overlay would absorb the press without closing
 // it. Android needs that answer synchronously, before any navigation runs.
 //
-// SCOPE RULE — these lists are ONLY for overlays that cannot handle back
-// themselves. Every BottomSheet (session drawer, agent selector, ACP sessions,
-// file search / history / details, TOC on narrow screens…) registers its own
-// priority handler in BottomSheet.vue, ranked by instance creation order so a
-// drawer created later (e.g. the agent selector, rendered after the session
-// drawer it nests inside) outranks the one beneath it. Listing a BottomSheet
-// here shadows that ranking: these lists are consulted first and close by array
-// position, not by which drawer is on top.
+// SCOPE RULE — these are ONLY the overlays that cannot handle back themselves.
+// Everything else registers itself:
+//   · every BottomSheet (session drawer, agent selector, ACP sessions, file
+//     search / history / details, TOC on narrow screens…) registers on open and
+//     unregisters on close, in the `drawer` tier;
+//   · dialogs, popup menus and the lightbox register in the `dialog` tier.
+// Listing one of those here would shadow its own registration: these pairs are
+// consulted first and close by array position rather than by which one is on
+// top — the "swipe once does nothing, swipe twice closes both" bug.
 //
-// That is exactly the "swipe once does nothing, swipe twice closes both" bug:
-// with the session drawer enumerated, the first swipe closed it while the agent
-// selector opened *inside* it stayed on screen (its scrim hid the session list,
-// so nothing appeared to happen), and the second swipe then closed the selector.
+// The three below are in-flow panels drawn inside a tab's content (the share
+// modal is a ModalDialog but its open state lives here in App.vue, not in the
+// component): they are only reachable once no drawer absorbed the press, since
+// a drawer's scrim covers them. Closing one while a drawer is on top is the
+// same "nothing happened" symptom, so they sit in the `inFlow` tier, BELOW the
+// drawers, and are tried last.
 //
-// LAYERING RULE — because the drawers now sit in the middle of the dispatch,
-// what is left is split by where it stacks relative to them, so the press
-// always lands on whatever is actually topmost:
-//   above  → drawn over every drawer (share modal, z-index 2500 vs 1000)
-//   middle → the registered drawers, dispatched by priority
-//   below  → in-flow panels inside a tab's content, which any open drawer covers
-// Closing a "below" panel while a drawer is on top is the same "nothing
-// happened" symptom, so those must be tried last.
-const overlayClosersAboveDrawers = [
-  { open: () => shareLinkOpen.value, close: () => { shareLinkOpen.value = false } },
+// The TOC dock is wide-screen-only: on narrow screens the TOC is a BottomSheet
+// (TocDrawer) and closes through its own registration, so pairing the dock with
+// isWideScreen selects that branch.
+const appOverlays: Array<{ id: string; open: () => boolean; close: () => void; tier: BackTier; rank?: number }> = [
+  { id: 'share-link', open: () => shareLinkOpen.value, close: () => { shareLinkOpen.value = false }, tier: 'dialog' },
+  // The search bar lives inside the file view, and `viewSearchActive` is not
+  // cleared on a tab switch — without the visibility gate a back press on
+  // another tab would dismiss a search box the user cannot see.
+  { id: 'view-search', open: () => panelIsActive('view') && viewSearchActive.value, close: () => closeViewSearch(), tier: 'inFlow', rank: 2 },
+  { id: 'toc-dock', open: () => isWideScreen.value && effectiveTocOpen.value, close: () => tocDockPref.close(), tier: 'inFlow', rank: 1 },
 ]
 
-// In-flow panels inside the file view. They have no handler of their own, and
-// an open drawer's scrim covers them — so they are only reachable once no
-// drawer absorbed the press. The TOC dock is wide-screen-only: on narrow
-// screens the TOC is a BottomSheet (TocDrawer) and closes through its own
-// registration, so pairing the dock with isWideScreen selects that branch.
-const overlayClosersBelowDrawers = [
-  { open: () => viewSearchActive.value, close: () => closeViewSearch() },
-  { open: () => isWideScreen.value && effectiveTocOpen.value, close: () => tocDockPref.close() },
-]
+let unregisterAppOverlays: Array<() => void> = []
 
-function hasTopmostOverlay() {
-  if (overlayClosersAboveDrawers.some((overlay) => overlay.open())) return true
-  if (canNavigateBackOverlay()) return true
-  return overlayClosersBelowDrawers.some((overlay) => overlay.open())
+function registerAppOverlays() {
+  for (const overlay of appOverlays) {
+    unregisterAppOverlays.push(registerBackHandler({
+      id: `app-overlay-${overlay.id}`,
+      canGoBack: () => overlay.open(),
+      goBack: () => overlay.close(),
+      tier: overlay.tier,
+      rank: overlay.rank,
+    }))
+  }
 }
 
-function closeTopmostOverlay() {
-  for (const overlay of overlayClosersAboveDrawers) {
-    if (overlay.open()) {
-      overlay.close()
-      return true
-    }
-  }
-  // Registered drawers — ordered by open sequence, so the topmost wins. Must
-  // run before the "below" group: those panels are hidden behind a drawer.
-  if (handleBackNavigationOverlay()) return true
-  for (const overlay of overlayClosersBelowDrawers) {
-    if (overlay.open()) {
-      overlay.close()
-      return true
-    }
-  }
-  return false
+function unregisterAppOverlayHandlers() {
+  for (const unregister of unregisterAppOverlays) unregister()
+  unregisterAppOverlays = []
 }
+
+// 必须在 appOverlays 依赖的 ref（shareLinkOpen / viewSearchActive 等）都初始化
+// 之后再登记 —— 放在 setup 前段会踩暂时性死区（TDZ）导致整个应用白屏。
+registerAppOverlays()
 
 navCoordinator = useNavigationCoordinator({
   store,
@@ -4197,8 +4411,8 @@ navCoordinator = useNavigationCoordinator({
     requestScrollCapture: () => fileOverlayRef.value?.captureScroll?.(),
   },
   backHooks: {
-    hasTopmostOverlay,
-    closeTopmostOverlay,
+    hasTopmostOverlay: canNavigateBackOverlay,
+    closeTopmostOverlay: handleBackNavigationOverlay,
     canNavigateBack,
     handleBackNavigation,
   },
@@ -4888,8 +5102,8 @@ function onGlobalDragEnd() {
 
 function onChatColDragEnter(e: DragEvent) {
   // 工作流运行会话：节点追问接口只收纯文本，落进来的附件 / 引用都会被丢，
-  // 所以干脆不接这个落点（不亮提示，也不预置附件）。
-  if (isWorkflowSession.value) return
+  // 所以干脆不接这个落点（不亮提示，也不预置附件）。只读壳同理。
+  if (isWorkflowSession.value || isReadOnlySession.value) return
   const internal = hasAttachDragData(e.dataTransfer)
   // 条目：dataTransfer 里认不出来时，还有应用通过 postMessage 交过来的那一份
   // （沙箱 iframe 跨源，自定义 MIME 可能读不到，见 utils/itemDrag.ts）。
@@ -4914,7 +5128,7 @@ function isOSFileDrop(e: DragEvent) {
 }
 
 function onChatColDragOver(e: DragEvent) {
-  if (isWorkflowSession.value) return
+  if (isWorkflowSession.value || isReadOnlySession.value) return
   // Allow the drop for internal attach drags (wide-screen), quote drags, and OS
   // file drops.
   //
@@ -4952,8 +5166,8 @@ function onChatColDragLeave(e: DragEvent) {
 
 function onChatColDrop(e: DragEvent) {
   resetChatDrop()
-  // 工作流运行会话不接拖进来的附件 / 引用（见 onChatColDragEnter）。
-  if (isWorkflowSession.value) return
+  // 工作流运行会话与只读壳不接拖进来的附件 / 引用（见 onChatColDragEnter）。
+  if (isWorkflowSession.value || isReadOnlySession.value) return
   // An item dragged out of a hosted app → one attachment that carries its title,
   // its text AND its pictures. Checked before the attach branch because an item
   // has no path: parsed as an attachment it would contribute an empty path.
@@ -5583,12 +5797,7 @@ onMounted(async () => {
       } catch {
         // Proceed anyway — the task list may already be populated
       }
-      switchTab('tasks')
-      navigateToTaskSettings(Number(navTaskId))
-      if (navExecutionId) {
-        // openExecDetail without execData will auto-fetch from API via refreshExecDetail
-        openExecDetail(navExecutionId)
-      }
+      await jumpToTaskExecution(Number(navTaskId), navExecutionId)
     }
 
     // Check localStorage for pending navigation (cross-project reload)
@@ -5891,7 +6100,7 @@ function handleCtrlG(e: KeyboardEvent) {
      stopLocalLinkGuard = initLocalLinkGuard((href, anchor) => {
          const fromChat = !!anchor?.closest('.chat-panel, .chat-panel-content, .chat-message, .chat-messages')
            || (isWideScreen.value ? activePane.value === PANE_RIGHT : activeTab.value === 'chat')
-         const fromTask = !!anchor?.closest('.task-panel, .task-overview, .task-exec-detail') || panelIsActive('tasks')
+         const fromTask = !!anchor?.closest('.task-panel, .task-overview') || panelIsActive('tasks')
          const fromHistory = !!anchor?.closest('.history-panel') || panelIsActive('history')
          const source = fromChat ? 'chat' : fromTask ? 'task' : fromHistory ? 'history' : undefined
          openFilePath(href, undefined, undefined, source)
@@ -5932,6 +6141,7 @@ onUnmounted(() => {
     removeCompletionHandler()
     completionPopover.reset()
     disposeAndroidBackPress()
+    unregisterAppOverlayHandlers()
     window.removeEventListener('clawbench-reconnect', handleReconnect)
     destroyGlobalEvents()
     unregisterAppEventListeners()
@@ -6166,6 +6376,22 @@ onUnmounted(() => {
     overflow: hidden;
     white-space: nowrap;
 }
+/* 顶栏三态里只读两态的样式（docs/plans/2026-12-27-session-readonly-shell-design.md）：
+   顶栏还是同一个元素，只换底色、底边与左缘 3px 色条 —— 定时任务跟主题强调色走，
+   归档用中性灰。右侧的侧栏按钮位置不变。 */
+.chat-title-bar[data-state="scheduled"] {
+    --titlebar-state-accent: var(--accent-color, #0066cc);
+    background: color-mix(in srgb, var(--titlebar-state-accent) 8%, var(--bg-secondary));
+    border-bottom-color: color-mix(in srgb, var(--titlebar-state-accent) 30%, var(--border-color));
+    box-shadow: inset 3px 0 0 color-mix(in srgb, var(--titlebar-state-accent) 70%, transparent);
+    padding-left: calc(var(--space-4) + 3px);
+}
+.chat-title-bar[data-state="archived"] {
+    --titlebar-state-accent: var(--text-muted, #6c757d);
+    background: color-mix(in srgb, var(--text-primary) 5%, var(--bg-secondary));
+    box-shadow: inset 3px 0 0 color-mix(in srgb, var(--titlebar-state-accent) 55%, transparent);
+    padding-left: calc(var(--space-4) + 3px);
+}
 /* Session-switch skeleton in the chat title bar. Geometry only — the fill and
    shimmer come from the global .skeleton-block primitive (web/css/components.css),
    shared with the message-area ChatSkeleton. */
@@ -6236,7 +6462,7 @@ onUnmounted(() => {
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
     background: transparent;
-    color: var(--text-primary);
+    color: var(--text-secondary);
     font-size: var(--font-size-sm);
     font-weight: var(--font-weight-medium);
     padding: calc(3 * var(--dp)) var(--space-2);
@@ -6261,6 +6487,7 @@ onUnmounted(() => {
 }
 .chat-title-name-btn > svg {
     flex: none;
+    color: var(--text-secondary);
 }
 /* Re-open button for the collapsed session sidebar, right-most in the bar.
    Icon-only box, muted at rest, accent on hover/focus; owns `margin-left: auto`

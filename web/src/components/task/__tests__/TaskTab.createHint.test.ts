@@ -24,9 +24,6 @@ vi.mock('@/components/task/TaskListPage.vue', () => ({
 vi.mock('@/components/task/TaskDetailPage.vue', () => ({
   default: { name: 'TaskDetailPage', template: '<div class="stub-detail" />' },
 }))
-vi.mock('@/components/task/TaskExecDetail.vue', () => ({
-  default: { name: 'TaskExecDetail', template: '<div class="stub-exec" />' },
-}))
 vi.mock('@/components/task/TaskFormPage.vue', () => ({
   default: { name: 'TaskFormPage', template: '<div class="stub-form" />' },
 }))
@@ -49,15 +46,12 @@ vi.mock('@/composables/useTaskTab', async () => {
     useTaskTab: () => ({
       currentView: ref('list'),
       selectedTaskId: ref(null),
-      selectedExecData: ref(null),
-      execDetailOpen: ref(false),
       formViewOpen: ref(false),
       formMode: ref('create'),
       tasksLoaded: ref(false),
       goBack: vi.fn(),
       navigateToTaskSettings: vi.fn(),
       navigateToList: vi.fn(),
-      closeExecDetail: vi.fn(),
       openCreateForm: mockOpenCreateForm,
       openEditForm: vi.fn(),
       closeForm: vi.fn(),
@@ -66,9 +60,9 @@ vi.mock('@/composables/useTaskTab', async () => {
   }
 })
 
-vi.mock('@/composables/useEdgeSwipeBack', () => ({
-  useFeatureBackHandler: vi.fn(),
-  PRIORITY_PAGE: 100,
+vi.mock('@/composables/useBackHandler', () => ({
+  usePanelBack: vi.fn(),
+  registerBackHandler: vi.fn(() => () => {}),
 }))
 
 vi.mock('@/stores/app', () => ({ store: { state: { tasks: [] } } }))

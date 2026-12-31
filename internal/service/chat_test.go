@@ -149,6 +149,7 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
 	mail_subject TEXT NOT NULL DEFAULT '',
 	mail_body TEXT NOT NULL DEFAULT '',
 	mail_has_attachment INTEGER NOT NULL DEFAULT 0,
+	webhook_token TEXT NOT NULL DEFAULT '',
 			app_id TEXT NOT NULL DEFAULT '',
 	status TEXT DEFAULT 'active',
 	repeat_mode TEXT NOT NULL DEFAULT 'unlimited',
@@ -4135,7 +4136,7 @@ func TestGetSessions_UnreadCount_StreamingExcluded(t *testing.T) {
 }
 
 func TestGetSessions_UnreadCount_AfterLastRead(t *testing.T) {
-	setupDB(t)
+	db := setupDB(t)
 
 	sid := helperCreateSession(t, "/project", "claude", "Read Some")
 
@@ -4148,8 +4149,10 @@ func TestGetSessions_UnreadCount_AfterLastRead(t *testing.T) {
 	// Mark as read
 	service.UpdateLastRead(sid)
 
-	// Small sleep to ensure created_at is after last_read_at (SQLite second precision)
-	time.Sleep(1100 * time.Millisecond)
+	// created_at is second-precision in SQLite, so the next message must land in
+	// a later second than last_read_at. Poll the DB clock instead of guessing
+	// how long that takes.
+	waitSQLiteSecondPast(t, db, sid)
 
 	// Add 1 more assistant message after reading
 	_, err = service.AddChatMessage("/project", "claude", sid, "assistant", "new 1", nil, false, "")
@@ -6598,6 +6601,7 @@ func TestReplaceSessionHistory_RollbackRestoresHistory(t *testing.T) {
 // (which drains the queued message). B1: the first message is consumed by
 // consumeFirstQueuedMessage so the drain loop does NOT execute it a second time.
 func TestEnqueueAndMaybeStart_NotRunning_StartsGoroutine(t *testing.T) {
+	_, baseInFlight := service.TurnActivityForTest()
 	db := setupDB(t)
 	_ = db
 	sid := helperCreateSession(t, "/project", "claude", "Enqueue Start")
@@ -6622,7 +6626,7 @@ func TestEnqueueAndMaybeStart_NotRunning_StartsGoroutine(t *testing.T) {
 	// for it to fully unwind BEFORE the test DB is torn down (otherwise the
 	// goroutine's deferred cleanup touches a nil DB).
 	service.CancelSession(sid)
-	time.Sleep(200 * time.Millisecond)
+	waitTurnsDrained(t, baseInFlight)
 }
 
 // TestEnqueueAndMaybeStart_FirstMessageRace_PreservesEarlierQueued verifies
@@ -6633,6 +6637,7 @@ func TestEnqueueAndMaybeStart_NotRunning_StartsGoroutine(t *testing.T) {
 // own message would leave the earlier message queued for double-execution
 // (or, in the symmetric race, dropped entirely).
 func TestEnqueueAndMaybeStart_FirstMessageRace_PreservesEarlierQueued(t *testing.T) {
+	_, baseInFlight := service.TurnActivityForTest()
 	db := setupDB(t)
 	_ = db
 	sid := helperCreateSession(t, "/project", "claude", "Enqueue Race")
@@ -6666,7 +6671,7 @@ func TestEnqueueAndMaybeStart_FirstMessageRace_PreservesEarlierQueued(t *testing
 
 	// Clean up: cancel to kill the started goroutine, then wait for unwind.
 	service.CancelSession(sid)
-	time.Sleep(200 * time.Millisecond)
+	waitTurnsDrained(t, baseInFlight)
 }
 
 // TestEnqueueAndMaybeStart_ConcurrentEnqueues_NoMessageLoss verifies the R1
@@ -6682,6 +6687,7 @@ func TestEnqueueAndMaybeStart_ConcurrentEnqueues_NoMessageLoss(t *testing.T) {
 	// in-memory database, hiding rows written by other connections).
 	db.SetMaxOpenConns(1)
 	_ = db
+	_, baseInFlight := service.TurnActivityForTest()
 	// Register a blocking mock backend so the winner's goroutine stays alive
 	// while the loser enqueues. With an unknown backend the winner would fail
 	// immediately (unsupported backend), clearing the running flag before the
@@ -6740,7 +6746,7 @@ func TestEnqueueAndMaybeStart_ConcurrentEnqueues_NoMessageLoss(t *testing.T) {
 
 	// Clean up: cancel kills the running session and releases the gate.
 	service.CancelSession(sid)
-	time.Sleep(300 * time.Millisecond)
+	waitTurnsDrained(t, baseInFlight)
 }
 
 // enqueueBlockingBackend blocks until the session is cancelled so an execution
@@ -6769,6 +6775,7 @@ func (m *enqueueBlockingBackend) ExecuteStream(ctx context.Context, _ ai.ChatReq
 // session is already running, EnqueueAndMaybeStart does NOT start a second
 // goroutine — it signals the existing drain loop instead.
 func TestEnqueueAndMaybeStart_Running_DoesNotStartGoroutine(t *testing.T) {
+	_, baseInFlight := service.TurnActivityForTest()
 	db := setupDB(t)
 	_ = db
 	sid := helperCreateSession(t, "/project", "claude", "Enqueue Running")
@@ -6789,12 +6796,10 @@ func TestEnqueueAndMaybeStart_Running_DoesNotStartGoroutine(t *testing.T) {
 	// Message should be queued in DB (drain loop will pick it up).
 	assert.Equal(t, 1, service.GetQueuedCount(sid))
 
-	// Clean up: cancel kills the running session AND prevents the B2
-	// self-heal goroutine (scheduled 100ms later) from starting a new one.
-	// Wait for the self-heal window to pass so its goroutine can unwind
-	// before the test DB is torn down.
+	// Clean up: cancel the running session and wait for any turn goroutine to
+	// unwind before the test DB is torn down.
 	service.CancelSession(sid)
-	time.Sleep(200 * time.Millisecond)
+	waitTurnsDrained(t, baseInFlight)
 }
 
 // TestQueuedMessage_DrainYieldsConversationalIdOrder is the end-to-end proof of
@@ -7295,6 +7300,71 @@ func TestLookupSessionProjectPathActive_ArchivedIsMissing(t *testing.T) {
 		"the active-only lookup must treat an archived session as absent")
 }
 
+func TestLookupSessionProjectPathAny_ArchivedIsFound(t *testing.T) {
+	setupDB(t)
+	sid := helperCreateSession(t, "/project", "claude", "Test")
+	_, err := store.UnsafeDBForTest().Exec(`UPDATE chat_sessions SET archived = 1 WHERE id = ?`, sid)
+	require.NoError(t, err)
+
+	path, outcome := service.LookupSessionProjectPathAny(sid)
+	assert.Equal(t, service.SessionFound, outcome,
+		"the read-only lookup must still resolve an archived session")
+	// Normalized on the way in: the stored path is rewritten per OS (D:\project
+	// on Windows), so compare against the same normalization.
+	assert.Equal(t, store.NormalizeProjectPath("/project"), path)
+}
+
+func TestLookupSessionProjectPathAny_SoftDeletedIsMissing(t *testing.T) {
+	setupDB(t)
+	sid := helperCreateSession(t, "/project", "claude", "Test")
+	_, err := store.UnsafeDBForTest().Exec(`UPDATE chat_sessions SET archived = 1, deleted_at = CURRENT_TIMESTAMP WHERE id = ?`, sid)
+	require.NoError(t, err)
+
+	_, outcome := service.LookupSessionProjectPathAny(sid)
+	assert.Equal(t, service.SessionMissing, outcome,
+		"delete is not a reversible archive: a soft-deleted row stays missing")
+}
+
+func TestLookupSessionProjectPathAny_OrphanedSessionIsFound(t *testing.T) {
+	setupDB(t)
+	_, err := store.UnsafeDBForTest().Exec(
+		`INSERT INTO chat_sessions (id, project_id, backend, title, agent_id, agent_source, model, session_type, archived)
+		 VALUES ('orphan-any', 0, 'claude', 'orphan', '', 'default', '', 'chat', 0)`,
+	)
+	require.NoError(t, err)
+
+	path, outcome := service.LookupSessionProjectPathAny("orphan-any")
+	assert.Equal(t, service.SessionFound, outcome)
+	assert.Equal(t, "", path)
+}
+
+func TestLookupSessionProjectPathAny_DBError(t *testing.T) {
+	setupDB(t)
+
+	closedDB, err := sql.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	closedDB.Close()
+	cleanup := store.SetDBForTest(store.UnsafeDBForTest(), closedDB)
+	defer cleanup()
+
+	_, outcome := service.LookupSessionProjectPathAny("any")
+	assert.Equal(t, service.SessionLookupError, outcome)
+}
+
+func TestGetContextStateAny_ReadsArchivedSession(t *testing.T) {
+	setupDB(t)
+	sid := helperCreateSession(t, "/project", "claude", "Test")
+	_, err := store.UnsafeDBForTest().Exec(
+		`UPDATE chat_sessions SET archived = 1, context_state = '{"mode":{"currentModeId":"plan"}}' WHERE id = ?`, sid)
+	require.NoError(t, err)
+
+	assert.Nil(t, service.GetContextState(sid), "the active-only reader must not see an archived row")
+	state := service.GetContextStateAny(sid)
+	require.NotNil(t, state, "the read-only reader must still describe an archived session")
+	assert.NotNil(t, state.Mode)
+	assert.Equal(t, "plan", state.Mode.CurrentModeID)
+}
+
 func TestLookupSessionProjectPathActive_DBError(t *testing.T) {
 	setupDB(t)
 
@@ -7307,4 +7377,47 @@ func TestLookupSessionProjectPathActive_DBError(t *testing.T) {
 	_, outcome := service.LookupSessionProjectPathActive("any")
 	assert.Equal(t, service.SessionLookupError, outcome,
 		"a failing query must be distinguishable from a missing session")
+}
+
+// waitTurnsDrained waits until the in-flight turn count is back at its
+// pre-test value, i.e. every execution goroutine this test started has
+// unwound. Replaces the fixed sleeps that used to follow CancelSession and
+// guessed how long the goroutine would take to release the DB.
+func waitTurnsDrained(t *testing.T, base int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, inFlight := service.TurnActivityForTest()
+		if inFlight <= base {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("turn goroutines did not unwind: inFlight=%d, want <= %d", inFlight, base)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitSQLiteSecondPast waits until SQLite's CURRENT_TIMESTAMP has moved past
+// the session's last_read_at. created_at is second-precision, so a message
+// written in the same second as the mark-read would still compare equal.
+func waitSQLiteSecondPast(t *testing.T, db *sql.DB, sessionID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var after int
+		if err := db.QueryRow(
+			`SELECT CASE WHEN CURRENT_TIMESTAMP > COALESCE((SELECT last_read_at FROM chat_sessions WHERE id = ?), '') THEN 1 ELSE 0 END`,
+			sessionID,
+		).Scan(&after); err != nil {
+			t.Fatalf("probe sqlite clock: %v", err)
+		}
+		if after == 1 {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatal("sqlite CURRENT_TIMESTAMP never moved past last_read_at")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

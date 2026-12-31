@@ -266,7 +266,7 @@ UNIQUE：`(message_id)`
 | last_read_at | DATETIME | | — | 最后阅读时间 |
 | created_at | DATETIME | | CURRENT_TIMESTAMP | 创建时间 |
 | updated_at | DATETIME | | CURRENT_TIMESTAMP | 更新时间 |
-| trigger_mode | TEXT | NOT NULL | `'cron'` | 触发方式：cron / event / email（大小写敏感，`IsEventTriggered`/`IsEmailTriggered` 只认小写） |
+| trigger_mode | TEXT | NOT NULL | `'cron'` | 触发方式：cron / event / email / webhook（大小写敏感，`IsEventTriggered`/`IsEmailTriggered`/`IsWebhookTriggered` 只认小写） |
 | event_types | TEXT | NOT NULL | `''` | 事件类型列表（逗号分隔），仅 event 模式使用 |
 | mail_account_id | INTEGER | NOT NULL | `0` | 监听的邮箱账号（逻辑关联 `mail_accounts.id`），仅 email 模式使用 |
 | mail_folder | TEXT | NOT NULL | `''` | 监听的文件夹 IMAP 路径，空=收件箱 |
@@ -274,6 +274,9 @@ UNIQUE：`(message_id)`
 | mail_subject | TEXT | NOT NULL | `''` | 主题门控（子串） |
 | mail_body | TEXT | NOT NULL | `''` | 正文门控（子串） |
 | mail_has_attachment | INTEGER | NOT NULL | `0` | 是否要求带附件 |
+| webhook_token | TEXT | NOT NULL | `''` | Webhook 触发令牌（`/api/webhook/tasks/{token}` 的凭证），仅 webhook 模式使用 |
+
+索引：`idx_tasks_project(project_id, created_at DESC)`、`idx_tasks_webhook_token(webhook_token) WHERE webhook_token <> ''`（公开 webhook 接口按令牌查任务）
 
 索引：`idx_tasks_project(project_id, created_at DESC)`
 
@@ -426,7 +429,7 @@ UNIQUE：`(message_id)`
 
 ### harnesses（智能体运行框架）
 
-一个 **智能体运行框架** 是这台机器上可运行的一套 AI：厂商、ACP 启动命令、上次扫描是否找到它的 CLI，以及 ACP 握手答出来的能力快照。
+一个 **智能体运行框架** 是这台机器上可运行的一套 AI：厂商、ACP 启动命令、上次扫描是否找到它的 CLI，以及 ACP 握手答出来的能力快照与工具预算。
 
 两种来源：扫描按 PATH 探测，**一个厂商一行**（id 就是厂商 id）；手动添加的是自己写启动命令的那种（id 为 `custom-acp-<8hex>`，`vendor = custom-acp`）。
 
@@ -455,6 +458,7 @@ UNIQUE：`(message_id)`
 | acp_delete_session_confirmed | INTEGER | NOT NULL | `0` | `session/delete` 确实可用（即使未声明） |
 | acp_fork_session_probed | INTEGER | NOT NULL | `0` | `session/fork` 探针拿到过回答 |
 | acp_fork_session_confirmed | INTEGER | NOT NULL | `0` | `session/fork` 确实可用（即使未声明） |
+| tool_budgets | TEXT | NOT NULL | `'{}'` | 每轮工具预算 JSON（`model.ToolBudgets`：maxRounds / maxToolCalls / maxSubagents / maxParallelSubagents / bashTimeoutSec；同一框架下所有专家共用） |
 | created_at | DATETIME | | CURRENT_TIMESTAMP | 创建时间 |
 | updated_at | DATETIME | | CURRENT_TIMESTAMP | 更新时间 |
 
@@ -778,9 +782,9 @@ UNIQUE：`UNIQUE(token, owner, path, opened_at)`。
 
 索引：`idx_live_note_shots_token(token, at_ms)`。
 
-### live_sfu_config（会议中继配置，单行）
+### live_sfu_config（会议媒体转发配置，单行）
 
-整个安装一份：一个中继地址 + 一对凭据，所有选择中继的会议共用。`id` 恒为 1（`CHECK (id = 1)`）就是「单行」的保证——没有第二行可言。密钥只写不读：接口只回 `hasSecret`，从不回显。
+整个安装一份：一个转发地址 + 一对凭据，所有选择媒体转发的会议共用。`id` 恒为 1（`CHECK (id = 1)`）就是「单行」的保证——没有第二行可言。密钥只写不读：接口只回 `hasSecret`，从不回显。
 
 | 列名 | 类型 | 约束 | 默认值 | 说明 |
 |---|---|---|---|---|
@@ -1184,6 +1188,8 @@ UNIQUE：`(type, key_id)`
 | base_url | TEXT | NOT NULL | `''` | 端点；空表示只注入密钥 |
 | api_key | TEXT | NOT NULL | `''` | 凭据，永不回显 |
 | auth_mode | TEXT | NOT NULL | `auto` | `auto` / `x-api-key` / `bearer` |
+| context_windows | TEXT | NOT NULL | `'{}'` | 用户为每个模型自己填的上下文窗口（JSON 对象 `id → tokens`，设置页模型选择器里的输入框）；查窗口时优先级最高：本列 > 端点上报（`model_windows`）> models.dev 该提供商条目 > 未知（＝不自动压缩） |
+| model_windows | TEXT | NOT NULL | `'{}'` | 端点自己在模型列表里上报的上下文窗口（JSON 对象 `id → tokens`，如 OpenRouter `context_length` / Gemini `inputTokenLimit` / vLLM `max_model_len`）；探测 `/api/providers/{id}/models` 时写入。查窗口时优先级：`context_windows` > 本列 > models.dev 目录按该提供商查得 > 未知（不自动压缩，也不再跨提供商取最小值） |
 | created_at | DATETIME | | CURRENT_TIMESTAMP | 创建时间 |
 | updated_at | DATETIME | | CURRENT_TIMESTAMP | 更新时间 |
 

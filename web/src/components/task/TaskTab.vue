@@ -1,16 +1,13 @@
 <template>
   <div class="task-tab" v-show="active">
     <TaskListPage v-if="currentView === 'list' && !formViewOpen" ref="listPageRef" @create="onCreate" @select="onTaskSelect" />
-    <TaskDetailPage v-else-if="currentView === 'settings' && !execDetailOpen && !formViewOpen && selectedTaskData" :task="selectedTaskData" @edit="onEdit" @deleted="onTaskDeleted" />
+    <TaskDetailPage v-else-if="currentView === 'settings' && !formViewOpen && selectedTaskData" :task="selectedTaskData" @edit="onEdit" @deleted="onTaskDeleted" />
     <!-- Fallback for the combination the chain leaves uncovered: the settings
          view was requested for a task that is no longer in the list. The card /
          notification / deep link that led here can outlive the task (it was
          deleted after the entry point was rendered), and every branch below is
          gated on something derived from that task, so without this branch the
          panel renders as an empty shell with no way out.
-         Ordered BEFORE the exec-detail branch on purpose: a run's output is
-         anchored to a task that no longer exists, so showing the deleted
-         notice is more truthful than leaving stale output on screen.
          Gated on tasksLoaded so a valid task does not flash this before the
          first list fetch lands. -->
     <div v-else-if="taskMissing" class="task-missing">
@@ -22,7 +19,6 @@
         <span class="action-text">{{ t('task.backToList') }}</span>
       </button>
     </div>
-    <TaskExecDetail v-else-if="execDetailOpen && !formViewOpen" :execDetail="selectedExecData" :taskName="selectedTaskData?.name" :taskId="selectedTaskId" :in-chat-session-id="selectedTaskData?.targetSessionId || ''" @close="closeExecDetail" @open-file="onOpenFile" />
     <TaskFormPage v-else-if="formViewOpen" :mode="formMode" :task="(formMode === 'edit' ? selectedTaskData : null) as Record<string, unknown> | null" @close="closeForm" @saved="onFormSaved" />
     <!-- Last resort: the settings view was requested but the list has not been
          fetched yet, so the task's existence is still unknown. Showing the
@@ -46,7 +42,6 @@ import { useI18n } from 'vue-i18n'
 import { ArrowLeft, CalendarX } from 'lucide-vue-next'
 import TaskListPage from '@/components/task/TaskListPage.vue'
 import TaskDetailPage from '@/components/task/TaskDetailPage.vue'
-import TaskExecDetail from '@/components/task/TaskExecDetail.vue'
 // The form pulls the CodeMirror editor (1.4MB). It is only shown after the
 // user opens "new task" / "edit", so it must not sit in the first-screen
 // bundle — a static import here was what put the whole editor stack there.
@@ -57,7 +52,7 @@ import TaskCreateHintDialog from '@/components/task/TaskCreateHintDialog.vue'
 import PanelSkeleton from '@/components/common/PanelSkeleton.vue'
 import { buildAsyncComponentOptions } from '@/composables/useAsyncComponent'
 import { useTaskTab } from '@/composables/useTaskTab'
-import { useFeatureBackHandler, PRIORITY_PAGE } from '@/composables/useEdgeSwipeBack'
+import { usePanelBack } from '@/composables/useBackHandler'
 import { isTaskCreateHintDismissed } from '@/composables/useTaskCreateHint'
 import { store } from '@/stores/app'
 import '@/assets/modal-footer-btn.css'
@@ -68,20 +63,14 @@ const props = defineProps<{
   active: boolean
 }>()
 
-const emit = defineEmits<{
-  'open-file': [filePath: string, lineStart?: number]
-}>()
+const { currentView, selectedTaskId, formViewOpen, formMode, tasksLoaded, goBack, navigateToTaskSettings, navigateToList, openCreateForm, openEditForm, closeForm, loadTasks } = useTaskTab()
 
-const { currentView, selectedTaskId, selectedExecData, execDetailOpen, formViewOpen, formMode, tasksLoaded, goBack, navigateToTaskSettings, navigateToList, closeExecDetail, openCreateForm, openEditForm, closeForm, loadTasks } = useTaskTab()
-
-// Register back handler for task drill-down navigation
-// canGoBack checks: only when this tab is active AND has a drill-down view
-useFeatureBackHandler(
-  'tasks',
-  () => props.active && (currentView.value !== 'list' || execDetailOpen.value || formViewOpen.value),
-  () => goBack(),
-  PRIORITY_PAGE,
-)
+// Drill-down back: the tab must be the visible one AND have somewhere to go.
+usePanelBack('tasks', {
+  active: () => props.active,
+  canGoBack: () => currentView.value !== 'list' || formViewOpen.value,
+  goBack: () => goBack(),
+})
 
 // Read from store directly — NOT from listPageRef (Vue refs don't expose internal computed)
 const selectedTaskData = computed(() =>
@@ -149,10 +138,6 @@ async function onFormSaved(newTaskId: number) {
 function onTaskDeleted() {
   navigateToList()
   loadTasks()
-}
-
-function onOpenFile(filePath: string, lineStart?: number) {
-  emit('open-file', filePath, lineStart)
 }
 
 function onTaskSelect(taskId: number) {

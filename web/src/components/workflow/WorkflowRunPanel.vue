@@ -12,6 +12,7 @@
     >
       <template #mode-chip>
         <WorkflowModeChip
+          v-if="!readOnly"
           :unattended="unattended"
           :disabled="modeBusy || !canToggleMode"
           :title="modeTitle"
@@ -54,7 +55,7 @@
         <!-- 交互式 / 无人值守：这是这次运行的模式（状态位），不是动作，跟「运行中」
              同层信息，所以放在状态条最右端。点它才切换，只管这一次运行。 -->
         <WorkflowModeChip
-          v-if="run"
+          v-if="run && !readOnly"
           :unattended="unattended"
           :disabled="modeBusy || !canToggleMode"
           :title="modeTitle"
@@ -67,7 +68,7 @@
     <template v-if="enabled && !nodeChat">
       <!-- 待开始：初始输入卡片在时间轴最上方（概览页不再挂聊天输入栏）。 -->
       <WorkflowRunStartCard
-        v-if="run && run.status === 'pending'"
+        v-if="run && run.status === 'pending' && !readOnly"
         :run="run"
         @refresh="reload(true)"
       />
@@ -77,6 +78,7 @@
         :run="run"
         @open-node="onOpenNode"
         @open-snapshot="(p) => emit('open-snapshot', p)"
+        @retry-handoff="onRetryHandoff"
       />
       <div v-else class="wf-run-overview-empty">{{ resolveError ? t('workflow.run.loadFailed') : t('workflow.run.loading') }}</div>
     </template>
@@ -108,6 +110,7 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ArrowLeft } from 'lucide-vue-next'
 import { appLog } from '@/utils/appLog'
+import { useToast } from '@/composables/useToast'
 import { store } from '@/stores/app'
 import RunStructure from './RunStructure.vue'
 import WorkflowRunStartCard from './WorkflowRunStartCard.vue'
@@ -118,6 +121,7 @@ import { useRunPolling } from './useRunPolling'
 import {
   computeProgress,
   getRunBySession,
+  retryHandoff,
   runStatusKey,
   runStatusTone,
   setRunUnattended,
@@ -146,6 +150,13 @@ const props = defineProps<{
     /** 那次执行的节点会话 id（消息的 speaker）。 */
     sessionId?: string
   } | null
+  /**
+   * 只读壳（归档的工作流运行会话）：不画任何可写控件——模式 chip（会 POST
+   * unattended）、待开始的输入卡片（会 POST start）、底部命令栏（由宿主
+   * WorkflowRunFooter 自己按这个 prop 隐藏）。只读信息（状态条、结构视图、
+   * 消息）照常渲染。
+   */
+  readOnly?: boolean
 }>()
 
 /**
@@ -167,6 +178,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const toast = useToast()
 const TAG = 'WorkflowRunPanel'
 
 const runId = ref<string | null>(null)
@@ -295,6 +307,24 @@ const statusLabel = computed(() => {
 
 function onOpenNode(payload: { nodeId: string; name: string; execId?: string }) {
   emit('open-node', payload)
+}
+
+/** 交接卡解析失败后重新生成交接卡：调接口让引擎复用节点会话补交，再刷新详情。 */
+const retryingHandoff = ref(false)
+async function onRetryHandoff(payload: { nodeId: string; execId: string }) {
+  const r = run.value
+  if (!r || retryingHandoff.value) return
+  retryingHandoff.value = true
+  try {
+    await retryHandoff(r.id, payload.nodeId, payload.execId)
+    await reload(true)
+    toast.show(t('workflow.run.retryHandoffStarted'))
+  } catch (err) {
+    appLog.w(TAG, 'retry handoff failed', err)
+    toast.show(t('workflow.run.retryHandoffFailed'), { type: 'error', icon: 'error', duration: 3000 })
+  } finally {
+    retryingHandoff.value = false
+  }
 }
 
 /**

@@ -496,10 +496,10 @@ func (s *Scheduler) LoadTasksFromDB(projectPath string) error {
 		if task.Status != "active" {
 			continue
 		}
-		// Event-triggered tasks are never registered with cron: they are matched
-		// against forge events at dispatch time. Skipping them here prevents a
-		// failed cron registration on every startup.
-		if task.IsEventTriggered() {
+		// Event-triggered tasks (forge events, new mail, webhooks) are never
+		// registered with cron: they are driven at dispatch time. Skipping them
+		// here prevents a failed cron registration on every startup.
+		if task.HasEventSource() {
 			continue
 		}
 		// Validate agent_id against loaded agents. A workflow task has no agent
@@ -674,9 +674,10 @@ func (s *Scheduler) ResumeTask(id int64) error {
 		return fmt.Errorf("task is not paused")
 	}
 
-	// Event tasks have no cron entry to restore; flipping the status back to
-	// active is enough (the event matcher reads status from the DB).
-	if task.IsEventTriggered() {
+	// Event-source tasks (forge events, mail, webhooks) have no cron entry to
+	// restore; flipping the status back to active is enough (the dispatcher
+	// reads status from the DB).
+	if task.HasEventSource() {
 		_, _ = store.WriteExec("UPDATE scheduled_tasks SET status = 'active', updated_at = CURRENT_TIMESTAMP WHERE id = ?", id)
 		task.Status = "active"
 		return nil
@@ -707,7 +708,7 @@ func (s *Scheduler) TriggerTask(id int64) error {
 	if _, loaded := s.taskRunning.LoadOrStore(id, struct{}{}); loaded {
 		return fmt.Errorf("task %d already has a running execution", id)
 	}
-	go s.executeTask(task, task.ProjectPath, sourceManual, nil, nil)
+	go s.executeTask(task, task.ProjectPath, sourceManual, nil, nil, nil)
 	return nil
 }
 
@@ -736,7 +737,7 @@ func (s *Scheduler) triggerTaskWithContext(id int64, triggerType string, ec Even
 		slog.Info("event task deferred: already running", slog.Int64("task_id", id))
 		return false
 	}
-	s.executeTask(task, task.ProjectPath, triggerType, &ec, nil)
+	s.executeTask(task, task.ProjectPath, triggerType, &ec, nil, nil)
 	return true
 }
 
@@ -762,7 +763,7 @@ func (s *Scheduler) TriggerTaskWithMailContext(id int64, mc MailEventContext) bo
 		slog.Info("mail task deferred: already running", slog.Int64("task_id", id))
 		return false
 	}
-	go s.executeTask(task, task.ProjectPath, "email", nil, &mc)
+	go s.executeTask(task, task.ProjectPath, "email", nil, &mc, nil)
 	return true
 }
 
@@ -927,6 +928,8 @@ func validateTaskTrigger(task *model.ScheduledTask) error {
 		return validateEventTask(task)
 	case task.IsEmailTriggered():
 		return validateEmailTask(task)
+	case task.IsWebhookTriggered():
+		return validateWebhookTask(task)
 	default:
 		return nil
 	}
@@ -995,7 +998,7 @@ func (s *Scheduler) cronJob(task *model.ScheduledTask) cron.Job {
 			)
 			return
 		}
-		s.executeTask(current, projectPath, sourceAuto, nil, nil)
+		s.executeTask(current, projectPath, sourceAuto, nil, nil, nil)
 	})
 }
 
@@ -1195,7 +1198,39 @@ func abandonTurn(executor *SessionExecutor, eventCh <-chan ai.StreamEvent, sessi
 // eventCtx, when non-nil, carries the forge event that triggered this run: its
 // variables are rendered into the prompt and its payload is persisted on the
 // execution record for traceability.
-func (s *Scheduler) executeTask(task *model.ScheduledTask, projectPath string, triggerType string, eventCtx *EventContext, mailCtx *MailEventContext) { //nolint:gocognit,gocyclo // task execution with session lifecycle
+// triggerContextBlock returns the read-only block prepended to a task prompt
+// for the trigger that fired it, plus the URL/summary persisted on the
+// execution row. Empty block means the trigger injects no context (cron /
+// manual runs).
+func triggerContextBlock(mailCtx *MailEventContext, eventCtx *EventContext, webhookCtx *WebhookEventContext) (block, url, summary string) {
+	switch {
+	case mailCtx != nil:
+		block = RenderMailEventContext(*mailCtx)
+		return block, mailCtx.URL, block
+	case eventCtx != nil:
+		block = RenderEventContext(*eventCtx)
+		return block, eventCtx.URL, block
+	case webhookCtx != nil:
+		block = RenderWebhookEventContext(*webhookCtx)
+		return block, webhookCtx.URL, block
+	}
+	return "", "", ""
+}
+
+// renderTriggerPrompt returns the task's prompt with the trigger's template
+// placeholders substituted (NOT including the context block — that is prepended
+// by the caller so placeholders can never expand the injected body).
+func renderTriggerPrompt(task *model.ScheduledTask, mailCtx *MailEventContext, webhookCtx *WebhookEventContext) string {
+	switch {
+	case mailCtx != nil:
+		return applyMailTemplateVars(task.Prompt, *mailCtx)
+	case webhookCtx != nil:
+		return applyWebhookTemplateVars(task.Prompt, *webhookCtx)
+	}
+	return task.Prompt
+}
+
+func (s *Scheduler) executeTask(task *model.ScheduledTask, projectPath string, triggerType string, eventCtx *EventContext, mailCtx *MailEventContext, webhookCtx *WebhookEventContext) { //nolint:gocognit,gocyclo // task execution with session lifecycle
 	// Counted from the FIRST statement, not from the runTurn boundary inside
 	// runTaskTurns: before a turn exists this body creates the session, writes
 	// the execution row, builds the chat request (BuildStandaloneTaskRequest
@@ -1308,7 +1343,7 @@ func (s *Scheduler) executeTask(task *model.ScheduledTask, projectPath string, t
 			Phase:       RunningPhaseScript,
 		})
 
-		res := runGateScript(ctx, task, projectPath, mailCtx, eventCtx)
+		res := runGateScript(ctx, task, projectPath, mailCtx, eventCtx, webhookCtx)
 		s.runningExecutions.Delete(scriptExecID)
 		scriptRes = &res
 
@@ -1353,8 +1388,17 @@ func (s *Scheduler) executeTask(task *model.ScheduledTask, projectPath string, t
 	// Workflow tasks: the gate above has passed, so create the run and return.
 	// The run continues in the plugin's engine; SettleWorkflowTaskRun settles
 	// the execution row and the notification when it ends.
+	//
+	// The workflow's input is the SAME rendered prompt the prompt path would
+	// have used: the trigger context block and the substituted placeholders are
+	// what the run is about. Passing the raw task.Prompt dropped the request
+	// body (and the mail/forge context) on the floor for workflow tasks.
 	if isWorkflow {
-		s.startWorkflowTask(ctx, task, projectPath, triggerType)
+		input := renderTriggerPrompt(task, mailCtx, webhookCtx)
+		if block, _, _ := triggerContextBlock(mailCtx, eventCtx, webhookCtx); block != "" {
+			input = block + "\n\n" + input
+		}
+		s.startWorkflowTask(ctx, task, projectPath, triggerType, input)
 		return
 	}
 
@@ -1490,27 +1534,13 @@ func (s *Scheduler) executeTask(task *model.ScheduledTask, projectPath string, t
 	// (a task with no script leaves them untouched). The substituted prompt is
 	// what lands in the session history via AddChatMessage below, so the user
 	// can see exactly what the AI was given.
-	renderedPrompt := task.Prompt
-	if mailCtx != nil {
-		renderedPrompt = RenderMailEventContext(*mailCtx) + "\n\n" + task.Prompt
-		renderedPrompt = applyMailTemplateVars(renderedPrompt, *mailCtx)
-		if executionID != 0 {
-			if err := SetTaskExecutionEventPayload(executionID, mailCtx.URL, RenderMailEventContext(*mailCtx)); err != nil {
-				slog.Warn("failed to record mail payload on execution",
-					slog.Int64("execution_id", executionID), slog.String("err", err.Error()))
-			}
-		}
-	} else if eventCtx != nil {
-		renderedPrompt = RenderEventContext(*eventCtx) + "\n\n" + task.Prompt
-		// Persist the event payload on the execution so the notification can
-		// deep-link back to the originating issue/PR.
-		if executionID != 0 {
-			if err := SetTaskExecutionEventPayload(executionID, eventCtx.URL, RenderEventContext(*eventCtx)); err != nil {
-				slog.Warn("failed to record event payload on execution",
-					slog.Int64("execution_id", executionID), slog.String("err", err.Error()))
-			}
-		}
-	}
+	// Template substitution (mail/webhook placeholders, then the gating
+	// script's {{output}} family) runs on the task's OWN prompt, and the
+	// read-only trigger context block is prepended afterwards. Substituting over
+	// the already-spliced string would let a crafted payload expand itself: a
+	// 4000-char webhook body repeating {{webhookBody}} becomes a megabyte-sized
+	// prompt and the length cap means nothing.
+	renderedPrompt := renderTriggerPrompt(task, mailCtx, webhookCtx)
 	if scriptRes != nil {
 		renderedPrompt = renderScriptPrompt(renderedPrompt, *scriptRes)
 		// Persist the script result on the AI-phase execution row too, so the
@@ -1518,6 +1548,18 @@ func (s *Scheduler) executeTask(task *model.ScheduledTask, projectPath string, t
 		if executionID != 0 {
 			if err := SetTaskExecutionScriptResult(executionID, *scriptRes); err != nil {
 				slog.Warn("failed to record script result on execution",
+					slog.Int64("execution_id", executionID), slog.String("err", err.Error()))
+			}
+		}
+	}
+	if block, payloadURL, payloadSummary := triggerContextBlock(mailCtx, eventCtx, webhookCtx); block != "" {
+		renderedPrompt = block + "\n\n" + renderedPrompt
+		// Persist the trigger payload on the execution so the notification can
+		// deep-link back to the originating item (or, for webhook/mail, show
+		// what was sent).
+		if executionID != 0 {
+			if err := SetTaskExecutionEventPayload(executionID, payloadURL, payloadSummary); err != nil {
+				slog.Warn("failed to record trigger payload on execution",
 					slog.Int64("execution_id", executionID), slog.String("err", err.Error()))
 			}
 		}
@@ -2175,7 +2217,7 @@ func truncateScriptOutput(s string, truncated bool) string {
 // columns in the same order the scanner expects.
 const taskFullColumns = `s.id, COALESCE(p.path, ''), s.name, s.cron_expr, s.agent_id, s.prompt, s.script, s.script_timeout, s.session_id, s.target_session_id, s.target_kind, s.workflow_id,
 	s.trigger_mode, s.event_types,
-	s.mail_account_id, s.mail_folder, s.mail_from, s.mail_subject, s.mail_body, s.mail_has_attachment, s.app_id,
+	s.mail_account_id, s.mail_folder, s.mail_from, s.mail_subject, s.mail_body, s.mail_has_attachment, s.app_id, s.webhook_token,
 	s.status, s.repeat_mode, s.max_runs, s.last_run_at, s.next_run_at, s.run_count,
 	s.last_read_at, s.created_at, s.updated_at,
 	(SELECT COUNT(*) FROM task_executions e
@@ -2187,7 +2229,7 @@ func scanScheduledTask(t *model.ScheduledTask, scan func(dest ...any) error) err
 	var lastRun, nextRun, lastRead sql.NullTime
 	var hasAttachment int
 	if err := scan(&t.ID, &t.ProjectPath, &t.Name, &t.CronExpr, &t.AgentID, &t.Prompt, &t.Script, &t.ScriptTimeout, &t.SessionID, &t.TargetSessionID, &t.TargetKind, &t.WorkflowID, &t.TriggerMode, &t.EventTypes,
-		&t.MailAccountID, &t.MailFolder, &t.MailFrom, &t.MailSubject, &t.MailBody, &hasAttachment, &t.AppID, &t.Status, &t.RepeatMode, &t.MaxRuns, &lastRun, &nextRun, &t.RunCount, &lastRead, &t.CreatedAt, &t.UpdatedAt, &t.UnreadCount); err != nil {
+		&t.MailAccountID, &t.MailFolder, &t.MailFrom, &t.MailSubject, &t.MailBody, &hasAttachment, &t.AppID, &t.WebhookToken, &t.Status, &t.RepeatMode, &t.MaxRuns, &lastRun, &nextRun, &t.RunCount, &lastRead, &t.CreatedAt, &t.UpdatedAt, &t.UnreadCount); err != nil {
 		return err
 	}
 	if lastRun.Valid {
@@ -2269,11 +2311,11 @@ func insertTask(task *model.ScheduledTask) error {
 	}
 	result, err := store.WriteExec(
 		`INSERT INTO scheduled_tasks (project_id, name, cron_expr, agent_id, prompt, script, script_timeout, session_id, target_session_id, target_kind, workflow_id, trigger_mode, event_types,
-			mail_account_id, mail_folder, mail_from, mail_subject, mail_body, mail_has_attachment, app_id,
+			mail_account_id, mail_folder, mail_from, mail_subject, mail_body, mail_has_attachment, app_id, webhook_token,
 			status, repeat_mode, max_runs, next_run_at, run_count, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		projectID, task.Name, task.CronExpr, task.AgentID, task.Prompt, task.Script, task.ScriptTimeout, task.SessionID, task.TargetSessionID, targetKindOrDefault(task), task.WorkflowID, triggerModeOrDefault(task), task.EventTypes,
-		task.MailAccountID, task.MailFolder, task.MailFrom, task.MailSubject, task.MailBody, boolInt(task.MailHasAttachment), task.AppID,
+		task.MailAccountID, task.MailFolder, task.MailFrom, task.MailSubject, task.MailBody, boolInt(task.MailHasAttachment), task.AppID, task.WebhookToken,
 		task.Status, task.RepeatMode, task.MaxRuns, task.NextRunAt, task.RunCount, task.CreatedAt, task.UpdatedAt,
 	)
 	if err != nil {
@@ -2291,10 +2333,10 @@ func insertTask(task *model.ScheduledTask) error {
 func updateTask(task *model.ScheduledTask) error {
 	_, err := store.WriteExec(
 		`UPDATE scheduled_tasks SET name=?, cron_expr=?, agent_id=?, prompt=?, script=?, script_timeout=?, session_id=?, target_session_id=?, target_kind=?, workflow_id=?, trigger_mode=?, event_types=?,
-			mail_account_id=?, mail_folder=?, mail_from=?, mail_subject=?, mail_body=?, mail_has_attachment=?,
+			mail_account_id=?, mail_folder=?, mail_from=?, mail_subject=?, mail_body=?, mail_has_attachment=?, webhook_token=?,
 			status=?, repeat_mode=?, max_runs=?, next_run_at=?, run_count=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
 		task.Name, task.CronExpr, task.AgentID, task.Prompt, task.Script, task.ScriptTimeout, task.SessionID, task.TargetSessionID, targetKindOrDefault(task), task.WorkflowID, triggerModeOrDefault(task), task.EventTypes,
-		task.MailAccountID, task.MailFolder, task.MailFrom, task.MailSubject, task.MailBody, boolInt(task.MailHasAttachment),
+		task.MailAccountID, task.MailFolder, task.MailFrom, task.MailSubject, task.MailBody, boolInt(task.MailHasAttachment), task.WebhookToken,
 		task.Status, task.RepeatMode, task.MaxRuns, task.NextRunAt, task.RunCount, task.ID,
 	)
 	return err
@@ -2422,6 +2464,42 @@ func pinExecutionReply(executionID, messageID int64, blocks []model.ContentBlock
 			slog.Int64("message_id", messageID),
 			slog.String("err", err.Error()))
 	}
+}
+
+// TaskExecutionBySession 是一次执行按会话反查出来的归属：哪条任务、哪一次执行。
+type TaskExecutionBySession struct {
+	TaskID      int64
+	TaskName    string
+	ExecutionID int64
+	// CreatedAt is when this execution ran (task_executions.created_at, SQLite's
+	// "YYYY-MM-DD HH:MM:SS" text). The read-only shell's top strip shows it as
+	// the run's actual execution time — "第 N 次执行" was an ordinal the user
+	// cannot relate to anything, while the time is what they see in the task's
+	// execution log.
+	CreatedAt string
+}
+
+// FindTaskExecutionBySession 按会话 id 找「哪条任务的哪一次执行」。
+//
+// 只读壳要在顶部条上写「定时任务「xxx」· 执行时间」，而
+// GET /api/ai/chat 的响应里没有这层关系。同一会话可能对应多条执行（会话内执行
+// 绑定到一条普通对话，每次跑都记一行），取最新那条。普通会话返回 nil。
+func FindTaskExecutionBySession(sessionID string) *TaskExecutionBySession {
+	if sessionID == "" {
+		return nil
+	}
+	var out TaskExecutionBySession
+	err := store.ReadDB().QueryRow(
+		`SELECT te.id, te.task_id, COALESCE(t.name, ''), COALESCE(te.created_at, '')
+		   FROM task_executions te
+		   LEFT JOIN scheduled_tasks t ON t.id = te.task_id
+		  WHERE te.session_id = ?
+		  ORDER BY te.id DESC LIMIT 1`, sessionID,
+	).Scan(&out.ExecutionID, &out.TaskID, &out.TaskName, &out.CreatedAt)
+	if err != nil {
+		return nil
+	}
+	return &out
 }
 
 // SetTaskExecutionEventPayload records the forge event that triggered an
@@ -2968,7 +3046,7 @@ func SettleWorkflowTaskRun(runID, status, errMsg string) {
 // startWorkflowTask is the scheduler-side half of a workflow trigger. It records
 // the execution row, asks the plugin to create the run, links the two, and
 // returns without waiting for the run to finish.
-func (s *Scheduler) startWorkflowTask(ctx context.Context, task *model.ScheduledTask, projectPath, triggerType string) {
+func (s *Scheduler) startWorkflowTask(ctx context.Context, task *model.ScheduledTask, projectPath, triggerType, input string) {
 	if WorkflowTaskRunner == nil {
 		// The plugin registers from init(), but a build without it (tests,
 		// nofrp-style variants) must still be honest rather than silently
@@ -2992,7 +3070,7 @@ func (s *Scheduler) startWorkflowTask(ctx context.Context, task *model.Scheduled
 		TaskName:    task.Name,
 		ProjectPath: projectPath,
 		WorkflowID:  task.WorkflowID,
-		Input:       task.Prompt,
+		Input:       input,
 		TriggerType: triggerType,
 	})
 	if err != nil {
@@ -3036,4 +3114,74 @@ func (s *Scheduler) recordWorkflowTriggerFailure(task *model.ScheduledTask, trig
 	emitTaskEvent(fmt.Sprintf("%d", task.ID), statusFailed, execIDArg, "", "", task.Name)
 	slog.Error("workflow task not started", slog.Int64("task_id", task.ID), slog.String("reason", msg))
 	s.advanceTaskAfterRun(task, true)
+}
+
+// GetTaskByWebhookToken resolves the task a public webhook call addresses.
+//
+// An unknown or empty token yields an error; callers must answer 404 without
+// distinguishing "no such token" from "token belongs to a deleted task" so the
+// endpoint cannot be used to probe for valid tokens.
+//
+// Lives here (not in webhook_task_trigger_aliases.go) because it reads
+// taskFullColumns / scanScheduledTask, which are this file's.
+func GetTaskByWebhookToken(token string) (*model.ScheduledTask, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("webhook token is empty")
+	}
+	var t model.ScheduledTask
+	// The trailing `<> ''` predicate is what lets SQLite use the partial index
+	// idx_tasks_webhook_token (created with the same WHERE clause); without it
+	// every public webhook call is a full table scan.
+	row := store.ReadDB().QueryRow(
+		`SELECT `+taskFullColumns+`
+		FROM scheduled_tasks s
+		LEFT JOIN projects p ON p.id = s.project_id
+		WHERE s.webhook_token = ? AND s.webhook_token <> ''`,
+		token,
+	)
+	if err := scanScheduledTask(&t, row.Scan); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// RegenerateWebhookToken issues a fresh token for a webhook task, invalidating
+// the old URL. Returns the new token.
+func RegenerateWebhookToken(taskID int64) (string, error) {
+	token, err := GenerateWebhookToken()
+	if err != nil {
+		return "", err
+	}
+	if _, err := store.WriteExec(
+		"UPDATE scheduled_tasks SET webhook_token = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+		token, taskID,
+	); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// TriggerTaskWithWebhookContext starts one webhook-triggered run in the
+// background.
+//
+// Like the mail path it does NOT block: the HTTP caller is waiting for a quick
+// answer and a run takes minutes. The outcome tells the HTTP layer what
+// happened, so it can answer honestly instead of reporting success for a run
+// that never started.
+func (s *Scheduler) TriggerTaskWithWebhookContext(id int64, wc WebhookEventContext) WebhookTriggerOutcome {
+	if s.TasksDisabled() {
+		slog.Debug("webhook task suppressed: tasks are disabled", slog.Int64("task_id", id))
+		return WebhookTriggerDropped
+	}
+	task, err := GetTaskByID(id)
+	if err != nil {
+		slog.Warn("webhook task not found", slog.Int64("task_id", id), slog.String("err", err.Error()))
+		return WebhookTriggerDropped
+	}
+	if _, loaded := s.taskRunning.LoadOrStore(id, struct{}{}); loaded {
+		slog.Info("webhook task deferred: already running", slog.Int64("task_id", id))
+		return WebhookTriggerBusy
+	}
+	go s.executeTask(task, task.ProjectPath, "webhook", nil, nil, &wc)
+	return WebhookTriggered
 }
