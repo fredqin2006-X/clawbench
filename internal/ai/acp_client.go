@@ -867,6 +867,13 @@ func (c *ClawBenchACPClient) RequestPermission(ctx context.Context, p acp.Reques
 	if toolInput == "" {
 		toolInput = c.cachedToolInput(sessionID, toolCallID)
 	}
+	if c.connRef != nil {
+		if b := acpBehavior(c.connRef.BackendID()); b != nil && b.CanonicalToolInput != nil {
+			if name, input, ok := b.CanonicalToolInput(json.RawMessage(toolInput)); ok {
+				toolName, toolInput = name, string(input)
+			}
+		}
+	}
 
 	decision := PermissionDefault
 	if c.connRef != nil && PermissionHook != nil {
